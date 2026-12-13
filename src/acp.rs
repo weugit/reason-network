@@ -1999,10 +1999,7 @@ mod tests {
         let p = out_path.display().to_string();
         #[cfg(windows)]
         {
-            let escaped = p.replace('\'', "''");
-            format!(
-                "powershell -NoProfile -NonInteractive -Command \"$in = [Console]::In.ReadToEnd(); Add-Content -LiteralPath '{escaped}' -Value $in -NoNewline\""
-            )
+            format!("cmd.exe /c more >> \"{p}\"")
         }
         #[cfg(not(windows))]
         {
@@ -2087,7 +2084,7 @@ mod tests {
 
         // Wait for the async hook process to flush its stdin capture to disk.
         let mut captured = String::new();
-        for _ in 0..100 {
+        for _ in 0..200 {
             if let Ok(text) = std::fs::read_to_string(&out_path)
                 && text.contains('\n')
             {
