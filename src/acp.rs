@@ -1050,7 +1050,7 @@ fn required_session_id(params: &Value) -> std::result::Result<String, RpcError> 
 struct TargetOption {
     value: String,
     name: String,
-    description: Option<String>,
+    description: String,
 }
 
 fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOption> {
@@ -1068,10 +1068,12 @@ fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOptio
     let mut entries: Vec<(u8, u8, u8, TargetOption)> = live
         .into_iter()
         .map(|s| {
-            let disambiguated = if addr_counts.get(s.address.as_str()).copied().unwrap_or(0) > 1 {
-                format!("{}@{}", s.address, s.machine)
-            } else {
-                s.address.clone()
+            let duplicate = addr_counts.get(s.address.as_str()).copied().unwrap_or(0) > 1;
+            let value = if duplicate { format!("{}@{}", s.address, s.machine) } else { s.address.clone() };
+            let name = match (s.person == dir.person && !s.name.is_empty(), duplicate) {
+                (true, false) => s.name.clone(),
+                (true, true) => format!("{}@{}", s.name, s.machine),
+                (false, _) => value.clone(),
             };
             let tier_rank = match s.tier {
                 Tier::Push => 0,
@@ -1089,8 +1091,7 @@ fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOptio
                 "busy" => 2,
                 _ => 3,
             };
-            let name = format!("{} ({} · {} · {})", disambiguated, s.agent, s.status, s.tier.as_str());
-            let mut desc_parts = Vec::new();
+            let mut desc_parts = vec![format!("{} · {} · {}", s.agent, s.status, s.tier.as_str())];
             if let Some(repo) = &s.repo {
                 let place = match &s.branch {
                     Some(branch) => format!("{repo}@{branch}"),
@@ -1101,8 +1102,8 @@ fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOptio
             if let Some(doing) = s.doing.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
                 desc_parts.push(util::one_line(&render::defang(doing), 120));
             }
-            let description = (!desc_parts.is_empty()).then(|| desc_parts.join(" — "));
-            (tier_rank, repo_mismatch, status_rank, TargetOption { value: disambiguated, name, description })
+            let description = desc_parts.join(" — ");
+            (tier_rank, repo_mismatch, status_rank, TargetOption { value, name, description })
         })
         .collect();
 
@@ -1129,7 +1130,7 @@ fn build_config_options(dir: Option<&Directory>, local_repo: Option<&str>, curre
     };
     options.push(json!({
         "value": AUTO_TARGET,
-        "name": "Auto (Best Online Agent)",
+        "name": "Auto",
         "description": auto_desc,
     }));
 
@@ -1650,6 +1651,57 @@ mod tests {
     }
 
     #[test]
+    fn config_options_strip_own_prefix_disambiguate_and_move_status_to_description() {
+        let dir = Directory {
+            config_warning: None,
+            team: Some("hanyi的网络".into()),
+            person: "hanyi".into(),
+            machine: "whq".into(),
+            machines: vec![],
+            sessions: vec![
+                sample_session("hanyi/google", "whq", "google", "idle", Tier::Turn, None),
+                sample_session("hanyi/wr", "whq", "cursor", "idle", Tier::Turn, None),
+                sample_session("hanyi/wr", "hlf", "cursor", "idle", Tier::Turn, None),
+                sample_session("alice/claude", "mac", "claude-code", "idle", Tier::Push, Some("acme/api")),
+                sample_session("bob/codex", "mac", "codex", "busy", Tier::Turn, None),
+                sample_session("bob/codex", "linux", "codex", "busy", Tier::Turn, None),
+            ],
+        };
+
+        let config = build_config_options(Some(&dir), Some("acme/api"), AUTO_TARGET);
+        let options = config[0]["options"].as_array().unwrap();
+
+        let auto_desc = "Automatically selects the best online agent (currently: alice/claude)";
+        assert_eq!(options[0]["value"], "auto");
+        assert_eq!(options[0]["name"], "Auto");
+        assert_eq!(options[0]["description"], auto_desc);
+
+        let by_value = |v: &str| options.iter().find(|o| o["value"] == v).unwrap();
+
+        let google = by_value("hanyi/google");
+        assert_eq!(google["name"], "google");
+        assert_eq!(google["description"], "google · idle · turn — google ready");
+
+        let wr_whq = by_value("hanyi/wr@whq");
+        assert_eq!(wr_whq["name"], "wr@whq");
+        assert_eq!(wr_whq["description"], "cursor · idle · turn — cursor ready");
+
+        let wr_hlf = by_value("hanyi/wr@hlf");
+        assert_eq!(wr_hlf["name"], "wr@hlf");
+
+        let alice = by_value("alice/claude");
+        assert_eq!(alice["name"], "alice/claude");
+        assert_eq!(alice["description"], "claude-code · idle · push — acme/api@main — claude-code ready");
+
+        let bob_mac = by_value("bob/codex@mac");
+        assert_eq!(bob_mac["name"], "bob/codex@mac");
+        assert_eq!(bob_mac["description"], "codex · busy · turn — codex ready");
+
+        let bob_linux = by_value("bob/codex@linux");
+        assert_eq!(bob_linux["name"], "bob/codex@linux");
+    }
+
+    #[test]
     fn inline_target_matches_known_peer_but_ignores_file_paths() {
         let dir = sample_directory();
         assert_eq!(
@@ -1721,8 +1773,11 @@ mod tests {
         let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
         let options = created["result"]["configOptions"][0]["options"].as_array().unwrap();
         assert_eq!(options[0]["value"], "auto");
+        assert_eq!(options[0]["name"], "Auto");
         assert_eq!(options[1]["value"], "hanyi/api-claude");
+        assert_eq!(options[1]["name"], "api-claude");
         assert_eq!(options[3]["value"], "hanyi/chatgpt-2");
+        assert_eq!(options[3]["name"], "chatgpt-2");
 
         send_rpc(
             &mut client_wr,
