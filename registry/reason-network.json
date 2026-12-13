@@ -1,0 +1,44 @@
+{
+  "id": "reason-network",
+  "name": "Reason Network",
+  "version": "0.12.17",
+  "description": "Route ACP prompts to any live coding agent or personal assistant on your Reason Network.",
+  "repository": "https://github.com/reason-machines/reason-network",
+  "authors": ["Reason Machines"],
+  "license": "MIT OR Apache-2.0",
+  "license_url": "https://github.com/reason-machines/reason-network/blob/main/LICENSE-MIT",
+  "distribution": {
+    "binary": {
+      "windows-x86_64": {
+        "archive": "https://github.com/reason-machines/reason-network/releases/download/v0.12.17/reason-network-x86_64-pc-windows-msvc.zip",
+        "cmd": "./reason-network.exe",
+        "args": ["acp"]
+      },
+      "windows-aarch64": {
+        "archive": "https://github.com/reason-machines/reason-network/releases/download/v0.12.17/reason-network-aarch64-pc-windows-msvc.zip",
+        "cmd": "./reason-network.exe",
+        "args": ["acp"]
+      },
+      "darwin-aarch64": {
+        "archive": "https://github.com/reason-machines/reason-network/releases/download/v0.12.17/reason-network-aarch64-apple-darwin.tar.gz",
+        "cmd": "./reason-network",
+        "args": ["acp"]
+      },
+      "darwin-x86_64": {
+        "archive": "https://github.com/reason-machines/reason-network/releases/download/v0.12.17/reason-network-x86_64-apple-darwin.tar.gz",
+        "cmd": "./reason-network",
+        "args": ["acp"]
+      },
+      "linux-x86_64": {
+        "archive": "https://github.com/reason-machines/reason-network/releases/download/v0.12.17/reason-network-x86_64-unknown-linux-musl.tar.gz",
+        "cmd": "./reason-network",
+        "args": ["acp"]
+      },
+      "linux-aarch64": {
+        "archive": "https://github.com/reason-machines/reason-network/releases/download/v0.12.17/reason-network-aarch64-unknown-linux-musl.tar.gz",
+        "cmd": "./reason-network",
+        "args": ["acp"]
+      }
+    }
+  }
+}
