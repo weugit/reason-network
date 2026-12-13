@@ -3,13 +3,14 @@
 //! Exposes online Reason Network sessions dynamically as ACP `model` config options so ACP hosts (T3 Code, Zed,
 //! DeepSeek Harness, Orca, OpenHands) can message and delegate to any reachable peer without hardcoding cloud vendors.
 
-use crate::{client::Link, git, paths, proto::*, render, util};
+use crate::{client::Link, git, paths, proto::*, render, util, util::NoWindow};
 use anyhow::{Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fmt::Write as _,
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,6 +19,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Command,
     sync::{Mutex, Notify, mpsc},
     task::JoinSet,
 };
@@ -28,6 +30,8 @@ const AUTH_METHOD_ID: &str = "reason-network-setup";
 const AUTO_TARGET: &str = "auto";
 const DEFAULT_WAIT_SECS: u64 = 300;
 const INBOX_CHUNK_SECS: u64 = 15;
+const DEFAULT_WAKEUP_COOLDOWN_SECS: u64 = 60;
+const WAKEUP_TIMEOUT_SECS: u64 = 20;
 const MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 
 const ERR_PARSE: i64 = -32700;
@@ -38,29 +42,66 @@ const ERR_INTERNAL: i64 = -32603;
 const ERR_AUTH_REQUIRED: i64 = -32000;
 const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
 
+#[derive(Default)]
+pub struct AcpCliOptions {
+    pub target: Option<String>,
+    pub wait: Option<u64>,
+    pub wakeup_cmd: Option<String>,
+    pub wakeup_targets: Option<String>,
+    pub wakeup_cooldown_secs: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct AcpConfig {
     pub default_target: String,
     pub wait_secs: u64,
     pub inbox_chunk_secs: u64,
+    pub wakeup_cmd: Option<String>,
+    pub wakeup_targets: Vec<String>,
+    pub wakeup_cooldown_secs: u64,
+    pub wakeup_timeout_secs: u64,
 }
 
 impl AcpConfig {
-    pub fn resolve(target: Option<String>, wait: Option<u64>) -> Self {
-        let default_target = target
+    pub fn resolve(opts: AcpCliOptions) -> Self {
+        let default_target = opts
+            .target
             .or_else(|| paths::env_var("ACP_TARGET").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AUTO_TARGET.to_string());
-        let wait_secs = wait
+        let wait_secs = opts
+            .wait
             .or_else(|| paths::env_var("ACP_WAIT_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()))
             .unwrap_or(DEFAULT_WAIT_SECS);
-        Self { default_target, wait_secs, inbox_chunk_secs: INBOX_CHUNK_SECS }
+        let wakeup_cmd = opts
+            .wakeup_cmd
+            .or_else(|| paths::env_var("ACP_WAKEUP_CMD").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let wakeup_targets = opts
+            .wakeup_targets
+            .or_else(|| paths::env_var("ACP_WAKEUP_TARGETS").ok())
+            .map(|s| parse_wakeup_targets(&s))
+            .unwrap_or_default();
+        let wakeup_cooldown_secs = opts
+            .wakeup_cooldown_secs
+            .or_else(|| paths::env_var("ACP_WAKEUP_COOLDOWN_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()))
+            .unwrap_or(DEFAULT_WAKEUP_COOLDOWN_SECS);
+        Self {
+            default_target,
+            wait_secs,
+            inbox_chunk_secs: INBOX_CHUNK_SECS,
+            wakeup_cmd,
+            wakeup_targets,
+            wakeup_cooldown_secs,
+            wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+        }
     }
 }
 
-pub async fn run(target: Option<String>, wait: Option<u64>) -> Result<()> {
-    let config = AcpConfig::resolve(target, wait);
+pub async fn run(opts: AcpCliOptions) -> Result<()> {
+    let config = AcpConfig::resolve(opts);
     let backend = Backend::live();
     serve(tokio::io::stdin(), tokio::io::stdout(), backend, config).await
 }
@@ -238,6 +279,7 @@ enum HistoryItem {
 struct AcpSession {
     session_id: String,
     key: String,
+    address: String,
     cwd: String,
     repo: Option<String>,
     target: String,
@@ -292,6 +334,7 @@ struct State {
     output: mpsc::UnboundedSender<String>,
     sessions: Mutex<HashMap<String, AcpSession>>,
     active_turns: Mutex<HashMap<String, ActiveTurn>>,
+    wakeup_cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl State {
@@ -405,6 +448,7 @@ where
         output,
         sessions: Mutex::new(HashMap::new()),
         active_turns: Mutex::new(HashMap::new()),
+        wakeup_cooldowns: Mutex::new(HashMap::new()),
     });
 
     let mut input = BufReader::new(reader);
@@ -570,18 +614,19 @@ async fn handle_session_new(state: &Arc<State>, params: &Value) -> std::result::
     let link = state.backend.new_session_link();
     let now = now_iso8601();
 
-    link.register(SessionReg {
-        key: key.clone(),
-        agent: "acp".into(),
-        cwd: cwd.clone(),
-        agent_session_id: Some(session_id.clone()),
-        pid: Some(std::process::id()),
-        tier: Tier::Pull,
-        name: Some(name),
-        claude_dir: None,
-    })
-    .await
-    .map_err(|err| RpcError::internal(format!("Failed to register ACP session: {err:#}")))?;
+    let reg = link
+        .register(SessionReg {
+            key: key.clone(),
+            agent: "acp".into(),
+            cwd: cwd.clone(),
+            agent_session_id: Some(session_id.clone()),
+            pid: Some(std::process::id()),
+            tier: Tier::Pull,
+            name: Some(name),
+            claude_dir: None,
+        })
+        .await
+        .map_err(|err| RpcError::internal(format!("Failed to register ACP session: {err:#}")))?;
 
     let dir = state.backend.who(Some(key.clone())).await.ok();
     let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target);
@@ -591,6 +636,7 @@ async fn handle_session_new(state: &Arc<State>, params: &Value) -> std::result::
         AcpSession {
             session_id: session_id.clone(),
             key,
+            address: reg.address,
             cwd,
             repo,
             target,
@@ -723,6 +769,7 @@ async fn handle_session_set_config(state: &Arc<State>, params: &Value) -> std::r
 struct TurnInput {
     session_id: String,
     key: String,
+    from_address: String,
     repo: Option<String>,
     configured_target: String,
     link: SessionLink,
@@ -748,6 +795,7 @@ async fn handle_session_prompt(state: &Arc<State>, params: &Value) -> std::resul
         TurnInput {
             session_id: session_id.clone(),
             key: s.key.clone(),
+            from_address: s.address.clone(),
             repo: s.repo.clone(),
             configured_target: s.target.clone(),
             link: s.link.clone(),
@@ -862,6 +910,22 @@ async fn run_turn(state: &Arc<State>, input: TurnInput) -> std::result::Result<V
     if !delivery_summary.is_empty() {
         state.emit_thought(&input.session_id, &thought_id, &format!("{delivery_summary}\n"));
     }
+
+    let delivery_state = sent.recipients.first().map(|r| r.state.clone()).unwrap_or_else(|| delivery_summary.clone());
+    let from = if input.from_address.is_empty() { input.key.clone() } else { input.from_address.clone() };
+    maybe_trigger_wakeup(
+        state,
+        &input.session_id,
+        &thought_id,
+        WakeupPayload {
+            to: resolved_target.clone(),
+            from,
+            message_id: sent_id.clone().unwrap_or_default(),
+            delivery: delivery_state,
+            session_id: input.session_id.clone(),
+        },
+    )
+    .await;
 
     let wait_secs = state.config.wait_secs;
     if wait_secs == 0 {
@@ -1191,6 +1255,192 @@ fn format_replies(msgs: &[Message], requested_target: &str) -> String {
     sections.join("\n\n---\n\n")
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WakeupPayload {
+    to: String,
+    from: String,
+    message_id: String,
+    delivery: String,
+    session_id: String,
+}
+
+fn parse_wakeup_targets(raw: &str) -> Vec<String> {
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<u8> = pattern.to_ascii_lowercase().into_bytes();
+    let t: Vec<u8> = text.to_ascii_lowercase().into_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns true when `target` should invoke the configured wakeup hook.
+/// When `patterns` is empty (unset), all targets match by default.
+fn wakeup_target_matches(patterns: &[String], target: &str) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let base = render::without_machine(target);
+    patterns.iter().any(|p| glob_matches(p, target) || glob_matches(p, base))
+}
+
+/// Splits a command string into executable + arguments while preserving Windows backslash paths.
+fn parse_command_line(cmd: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '\\' && chars.peek() == Some(&'"') {
+                    current.push(chars.next().unwrap());
+                } else if c == '"' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    in_token = true;
+                } else if c == '\\' && chars.peek() == Some(&'"') {
+                    current.push(chars.next().unwrap());
+                    in_token = true;
+                } else {
+                    current.push(c);
+                    in_token = true;
+                }
+            }
+            Some(_) => unreachable!(),
+        }
+    }
+
+    if let Some(q) = quote {
+        bail!("unclosed {q} quote in wakeup command");
+    }
+    if in_token {
+        args.push(current);
+    }
+    if args.is_empty() {
+        bail!("wakeup command is empty");
+    }
+    Ok(args)
+}
+
+async fn maybe_trigger_wakeup(state: &Arc<State>, session_id: &str, thought_id: &str, payload: WakeupPayload) {
+    let Some(cmd_str) = state.config.wakeup_cmd.clone() else {
+        return;
+    };
+    if !wakeup_target_matches(&state.config.wakeup_targets, &payload.to) {
+        return;
+    }
+
+    let cooldown = Duration::from_secs(state.config.wakeup_cooldown_secs);
+    if !cooldown.is_zero() {
+        let peer_key = render::without_machine(&payload.to).to_ascii_lowercase();
+        let mut cooldowns = state.wakeup_cooldowns.lock().await;
+        let now = Instant::now();
+        if let Some(last) = cooldowns.get(&peer_key)
+            && now.duration_since(*last) < cooldown
+        {
+            return;
+        }
+        cooldowns.insert(peer_key, now);
+    }
+
+    state.emit_thought(
+        session_id,
+        thought_id,
+        &format!("[reason-network] Wakeup hook triggered for {}...\n", payload.to),
+    );
+
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let thought_id = thought_id.to_string();
+    let timeout = Duration::from_secs(state.config.wakeup_timeout_secs.max(1));
+    tokio::spawn(async move {
+        if let Err(err) = run_wakeup_command(&cmd_str, &payload, timeout).await {
+            state.emit_thought(
+                &session_id,
+                &thought_id,
+                &format!("[reason-network] Wakeup hook warning for {}: {err:#}\n", payload.to),
+            );
+        }
+    });
+}
+
+async fn run_wakeup_command(cmd_str: &str, payload: &WakeupPayload, timeout: Duration) -> Result<()> {
+    let argv = parse_command_line(cmd_str)?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.hide_window();
+
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("failed to spawn `{}`: {e}", argv[0]))?;
+    let mut json_bytes = serde_json::to_vec(payload)?;
+    json_bytes.push(b'\n');
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&json_bytes).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res?,
+        Err(_) => bail!("timed out after {}s", timeout.as_secs()),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = util::one_line(stderr.trim(), 160);
+        if detail.is_empty() {
+            bail!("exited with {}", output.status);
+        } else {
+            bail!("exited with {}: {detail}", output.status);
+        }
+    }
+    Ok(())
+}
+
 fn now_iso8601() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     format_unix_iso8601(secs)
@@ -1441,7 +1691,15 @@ mod tests {
         let (server_rd, server_wr) = tokio::io::split(server_io);
         let (client_rd, mut client_wr) = tokio::io::split(client_io);
 
-        let cfg = AcpConfig { default_target: AUTO_TARGET.into(), wait_secs: 5, inbox_chunk_secs: 1 };
+        let cfg = AcpConfig {
+            default_target: AUTO_TARGET.into(),
+            wait_secs: 5,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: None,
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
+            wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+        };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
 
@@ -1549,7 +1807,15 @@ mod tests {
         let (server_rd, server_wr) = tokio::io::split(server_io);
         let (client_rd, mut client_wr) = tokio::io::split(client_io);
 
-        let cfg = AcpConfig { default_target: AUTO_TARGET.into(), wait_secs: 1, inbox_chunk_secs: 1 };
+        let cfg = AcpConfig {
+            default_target: AUTO_TARGET.into(),
+            wait_secs: 1,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: None,
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
+            wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+        };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
 
@@ -1589,7 +1855,15 @@ mod tests {
         let (server_rd, server_wr) = tokio::io::split(server_io);
         let (client_rd, mut client_wr) = tokio::io::split(client_io);
 
-        let cfg = AcpConfig { default_target: AUTO_TARGET.into(), wait_secs: 1, inbox_chunk_secs: 1 };
+        let cfg = AcpConfig {
+            default_target: AUTO_TARGET.into(),
+            wait_secs: 1,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: None,
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
+            wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+        };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake), cfg));
         let mut lines = BufReader::new(client_rd).lines();
 
@@ -1624,7 +1898,15 @@ mod tests {
         let (server_rd, server_wr) = tokio::io::split(server_io);
         let (client_rd, mut client_wr) = tokio::io::split(client_io);
 
-        let cfg = AcpConfig { default_target: AUTO_TARGET.into(), wait_secs: 30, inbox_chunk_secs: 5 };
+        let cfg = AcpConfig {
+            default_target: AUTO_TARGET.into(),
+            wait_secs: 30,
+            inbox_chunk_secs: 5,
+            wakeup_cmd: None,
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
+            wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+        };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
 
@@ -1665,6 +1947,283 @@ mod tests {
         };
         assert_eq!(reply["result"]["stopReason"], "cancelled");
         assert!(!fake.stop_waits.lock().await.is_empty());
+
+        client_wr.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn wakeup_target_matching_supports_exact_wildcards_and_default_all() {
+        assert!(wakeup_target_matches(&[], "hanyi/google"));
+        assert!(wakeup_target_matches(&[], "alice/claude"));
+
+        let patterns = parse_wakeup_targets("hanyi/google, */chatgpt-*, bob/*");
+        assert!(wakeup_target_matches(&patterns, "hanyi/google"));
+        assert!(wakeup_target_matches(&patterns, "hanyi/google@winbox"));
+        assert!(wakeup_target_matches(&patterns, "alice/chatgpt-2"));
+        assert!(wakeup_target_matches(&patterns, "bob/api-claude"));
+        assert!(!wakeup_target_matches(&patterns, "hanyi/api-claude"));
+        assert!(!wakeup_target_matches(&patterns, "alice/google"));
+
+        let all = parse_wakeup_targets("*");
+        assert!(wakeup_target_matches(&all, "anyone/anything"));
+    }
+
+    #[test]
+    fn parse_command_line_handles_quotes_and_windows_paths() {
+        assert_eq!(
+            parse_command_line(r#"node C:\Users\wz\.reason\acp\wakeup-gmail.mjs"#).unwrap(),
+            vec!["node", r#"C:\Users\wz\.reason\acp\wakeup-gmail.mjs"#]
+        );
+        assert_eq!(
+            parse_command_line(
+                r#""C:\Program Files\nodejs\node.exe" "C:\Users\wz\.reason\acp\wakeup-gmail.mjs" --tag "my \"bell\"""#
+            )
+            .unwrap(),
+            vec![
+                r#"C:\Program Files\nodejs\node.exe"#,
+                r#"C:\Users\wz\.reason\acp\wakeup-gmail.mjs"#,
+                "--tag",
+                r#"my "bell""#,
+            ]
+        );
+        assert_eq!(
+            parse_command_line("sh -c 'cat >> /tmp/wakeup.log'").unwrap(),
+            vec!["sh", "-c", "cat >> /tmp/wakeup.log"]
+        );
+        assert!(parse_command_line("node \"unterminated").is_err());
+        assert!(parse_command_line("   ").is_err());
+    }
+
+    fn test_wakeup_capture_cmd(out_path: &std::path::Path) -> String {
+        let p = out_path.display().to_string();
+        #[cfg(windows)]
+        {
+            let escaped = p.replace('\'', "''");
+            format!(
+                "powershell -NoProfile -NonInteractive -Command \"$in = [Console]::In.ReadToEnd(); Add-Content -LiteralPath '{escaped}' -Value $in -NoNewline\""
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let escaped = p.replace('\'', "'\\''");
+            format!("sh -c 'cat >> \"{escaped}\"'")
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_wakeup_hook_receives_json_stdin_and_respects_cooldown() {
+        let out_path = std::env::temp_dir().join(format!("rn-acp-wakeup-{}.jsonl", Ulid::generate()));
+        let _ = std::fs::remove_file(&out_path);
+
+        let fake = FakeBackend::new(true, sample_directory());
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_rd, server_wr) = tokio::io::split(server_io);
+        let (client_rd, mut client_wr) = tokio::io::split(client_io);
+
+        let cfg = AcpConfig {
+            default_target: "hanyi/chatgpt-2".into(),
+            wait_secs: 5,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: Some(test_wakeup_capture_cmd(&out_path)),
+            wakeup_targets: parse_wakeup_targets("hanyi/chatgpt-*"),
+            wakeup_cooldown_secs: 60,
+            wakeup_timeout_secs: 15,
+        };
+        let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
+        let mut lines = BufReader::new(client_rd).lines();
+
+        send_rpc(
+            &mut client_wr,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/work" } }),
+        )
+        .await;
+        let sid = read_rpc_line(&mut lines).await["result"]["sessionId"].as_str().unwrap().to_string();
+
+        // Turn 1: should trigger wakeup hook and write JSON payload to out_path.
+        fake.push_reply(Message {
+            id: "01JREPLYWAKE00000000000001".into(),
+            from: "hanyi/chatgpt-2".into(),
+            from_agent: Some("chatgpt".into()),
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "First reply".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Wake up 1" }] },
+            }),
+        )
+        .await;
+
+        let mut turn1_thoughts = Vec::new();
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg.get("id") == Some(&json!(2)) {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+            if msg["params"]["update"]["sessionUpdate"] == "agent_thought_chunk" {
+                turn1_thoughts.push(msg["params"]["update"]["content"]["text"].as_str().unwrap().to_string());
+            }
+        }
+        assert!(
+            turn1_thoughts.iter().any(|t| t.contains("Wakeup hook triggered for hanyi/chatgpt-2")),
+            "expected wakeup thought, got: {turn1_thoughts:?}"
+        );
+
+        // Wait for the async hook process to flush its stdin capture to disk.
+        let mut captured = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&out_path)
+                && text.contains('\n')
+            {
+                captured = text;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let payload_lines: Vec<&str> = captured.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(payload_lines.len(), 1, "expected 1 wakeup payload line, got: {captured:?}");
+        let payload: Value = serde_json::from_str(payload_lines[0]).unwrap();
+        assert_eq!(payload["to"], "hanyi/chatgpt-2");
+        assert!(payload["from"].as_str().unwrap().starts_with("hanyi/t3-"));
+        assert_eq!(payload["messageId"], "01JTESTMSG0000000000000001");
+        assert_eq!(payload["delivery"], "pushed");
+        assert_eq!(payload["sessionId"], sid);
+
+        // Turn 2 immediately to same peer: should be suppressed by cooldown.
+        fake.push_reply(Message {
+            id: "01JREPLYWAKE00000000000002".into(),
+            from: "hanyi/chatgpt-2".into(),
+            from_agent: Some("chatgpt".into()),
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "Second reply".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Wake up 2" }] },
+            }),
+        )
+        .await;
+
+        let mut turn2_thoughts = Vec::new();
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg.get("id") == Some(&json!(3)) {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+            if msg["params"]["update"]["sessionUpdate"] == "agent_thought_chunk" {
+                turn2_thoughts.push(msg["params"]["update"]["content"]["text"].as_str().unwrap().to_string());
+            }
+        }
+        assert!(
+            !turn2_thoughts.iter().any(|t| t.contains("Wakeup hook triggered")),
+            "cooldown should suppress second wakeup, got: {turn2_thoughts:?}"
+        );
+
+        let after = std::fs::read_to_string(&out_path).unwrap_or_default();
+        assert_eq!(after.lines().filter(|l| !l.trim().is_empty()).count(), 1);
+
+        client_wr.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[tokio::test]
+    async fn acp_wakeup_hook_failure_does_not_block_turn() {
+        let fake = FakeBackend::new(true, sample_directory());
+        fake.push_reply(Message {
+            id: "01JREPLYFAILWAKE0000000001".into(),
+            from: "hanyi/chatgpt-2".into(),
+            from_agent: Some("chatgpt".into()),
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "Reply arrived despite hook failure".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (server_rd, server_wr) = tokio::io::split(server_io);
+        let (client_rd, mut client_wr) = tokio::io::split(client_io);
+
+        let cfg = AcpConfig {
+            default_target: "hanyi/chatgpt-2".into(),
+            wait_secs: 5,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: Some("reason-network-nonexistent-wakeup-binary-xyz".into()),
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: 0,
+            wakeup_timeout_secs: 5,
+        };
+        let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake), cfg));
+        let mut lines = BufReader::new(client_rd).lines();
+
+        send_rpc(
+            &mut client_wr,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/work" } }),
+        )
+        .await;
+        let sid = read_rpc_line(&mut lines).await["result"]["sessionId"].as_str().unwrap().to_string();
+
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Still deliver reply" }] },
+            }),
+        )
+        .await;
+
+        let mut chunks = Vec::new();
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg.get("id") == Some(&json!(2)) {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+            if msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+                chunks.push(msg["params"]["update"]["content"]["text"].as_str().unwrap().to_string());
+            }
+        }
+        assert!(chunks.join("").contains("Reply arrived despite hook failure"));
 
         client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
