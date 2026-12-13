@@ -320,6 +320,15 @@ enum Cmd {
         /// Seconds to wait for a peer reply on each turn (0 = return after sending)
         #[arg(long)]
         wait: Option<u64>,
+        /// External command to invoke asynchronously after sending a message (receives JSON on stdin)
+        #[arg(long)]
+        wakeup_cmd: Option<String>,
+        /// Comma-separated peer patterns that trigger the wakeup hook (e.g. `hanyi/google,*/chatgpt-*`; default: all targets)
+        #[arg(long)]
+        wakeup_targets: Option<String>,
+        /// Per-peer cooldown in seconds before the wakeup hook can fire again (default: 60)
+        #[arg(long, alias = "wakeup-cooldown")]
+        wakeup_cooldown_secs: Option<u64>,
     },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
@@ -345,7 +354,9 @@ async fn main() -> Result<()> {
             r
         }
         Some(Cmd::Mcp) => mcp::run().await,
-        Some(Cmd::Acp { target, wait }) => acp::run(target, wait).await,
+        Some(Cmd::Acp { target, wait, wakeup_cmd, wakeup_targets, wakeup_cooldown_secs }) => {
+            acp::run(acp::AcpCliOptions { target, wait, wakeup_cmd, wakeup_targets, wakeup_cooldown_secs }).await
+        }
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
