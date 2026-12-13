@@ -1538,7 +1538,7 @@ mod tests {
         }
         assert!(replayed_user && replayed_agent);
 
-        drop(client_wr);
+        client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
     }
 
@@ -1578,7 +1578,7 @@ mod tests {
         let created = read_rpc_line(&mut lines).await;
         assert!(created["result"]["sessionId"].as_str().is_some(), "{created}");
 
-        drop(client_wr);
+        client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
     }
 
@@ -1613,7 +1613,7 @@ mod tests {
         let resp = read_rpc_line(&mut lines).await;
         assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS);
 
-        drop(client_wr);
+        client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
     }
 
@@ -1666,7 +1666,7 @@ mod tests {
         assert_eq!(reply["result"]["stopReason"], "cancelled");
         assert!(!fake.stop_waits.lock().await.is_empty());
 
-        drop(client_wr);
+        client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
     }
 }
