@@ -1,3 +1,4 @@
+mod acp;
 mod agent;
 mod antigravity;
 mod bridge;
@@ -311,6 +312,15 @@ enum Cmd {
     },
     /// Run the MCP server on stdio (what agents launch)
     Mcp,
+    /// Run the ACP (Agent Client Protocol) server on stdio, routing turns to agents on Reason Network
+    Acp {
+        /// Default target agent address (e.g. `alice/api-claude`), or `auto`
+        #[arg(long)]
+        target: Option<String>,
+        /// Seconds to wait for a peer reply on each turn (0 = return after sending)
+        #[arg(long)]
+        wait: Option<u64>,
+    },
     /// Local JSON-lines transport for native agent adapters
     Bridge,
     /// Run the App-managed Antigravity delivery sidecar
@@ -335,6 +345,7 @@ async fn main() -> Result<()> {
             r
         }
         Some(Cmd::Mcp) => mcp::run().await,
+        Some(Cmd::Acp { target, wait }) => acp::run(target, wait).await,
         Some(Cmd::AntigravitySidecar) => antigravity::run().await,
         Some(Cmd::Bridge) => bridge::run().await,
         // Blocks this (the main) thread with AppKit's event loop; its daemon calls run on the runtime's workers.
@@ -721,6 +732,7 @@ async fn cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Daemon { .. }
         | Cmd::Mcp
+        | Cmd::Acp { .. }
         | Cmd::Bridge
         | Cmd::AntigravitySidecar
         | Cmd::Hook { .. }
