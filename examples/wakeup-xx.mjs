@@ -1,24 +1,30 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency unified `xx` (GrokBot) doorbell relay hook for `reason-network acp --wakeup-cmd`.
+ * Zero-dependency unified `grokbot-xx` doorbell relay hook for `reason-network acp --wakeup-cmd`.
  *
  * Reads a single JSON payload from stdin (NEVER forwards user prompt text):
- *   { "to": "hanyi/google", "from": "hanyi/t3-abc123", "messageId": "01J...", "delivery": "queued", "sessionId": "rn-..." }
+ *   { "to": "hanyi/gemini-wesoft", "from": "hanyi/t3-abc123", "messageId": "01J...", "delivery": "queued", "sessionId": "rn-..." }
+ *
+ * Zero-mapping email suffix rule:
+ *   After stripping `<person>/` prefix and `@machine` suffix, if the node name matches
+ *   `^(gemini|gpt)-([a-zA-Z0-9._+-]+)$`, automatically derives `<suffix>@gmail.com`
+ *   (e.g. `hanyi/gemini-hanyisoft` -> `hanyisoft@gmail.com`, `hanyi/gpt-wesoft` -> `wesoft@gmail.com`)
+ *   and includes `email=<derivedEmail>` in the `[RN-WAKE-RELAY]` instruction.
  *
  * Automatically chooses between two relay modes:
  *   1. Webhook mode (when RN_WAKEUP_XX_WEBHOOK_URL is set via env or ~/.reason/acp/.env):
  *      POSTs minimal relay metadata JSON to the configured webhook via built-in `fetch`.
  *   2. Zero-config Reason Network CLI mode (default):
- *      Calls `reason-network send <target_xx> "<relay instruction>"` (default target: `hanyi/xx`).
+ *      Calls `reason-network send <target_xx> "<relay instruction>"` (default target: `hanyi/grokbot-xx`).
  *
  * Loop protection:
- *   If `<to>` resolves to `<target_xx>` itself (e.g. `hanyi/xx` or `hanyi/xx@machine`),
+ *   If `<to>` resolves to `<target_xx>` itself (e.g. `hanyi/grokbot-xx` or `hanyi/grokbot-xx@machine`),
  *   exits silently with code 0 to prevent self-trigger loops.
  *
  * Config variables (env takes precedence over ~/.reason/acp/.env; secrets are never logged):
- *   RN_WAKEUP_XX_WEBHOOK_URL    Optional webhook endpoint to trigger `xx`
+ *   RN_WAKEUP_XX_WEBHOOK_URL    Optional webhook endpoint to trigger `grokbot-xx`
  *   RN_WAKEUP_XX_WEBHOOK_TOKEN  Optional Bearer token for the webhook endpoint
- *   RN_WAKEUP_XX_TARGET         Reason Network peer for `xx` (default: `hanyi/xx`)
+ *   RN_WAKEUP_XX_TARGET         Reason Network peer for `grokbot-xx` (default: `hanyi/grokbot-xx`)
  *   RN_WAKEUP_BIN               Path to `reason-network` executable (auto-detected if unset)
  */
 
@@ -27,8 +33,9 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 
-const DEFAULT_XX_TARGET = "hanyi/xx";
+const DEFAULT_XX_TARGET = "hanyi/grokbot-xx";
 const TIMEOUT_MS = 15_000;
+const SUFFIX_EMAIL_RE = /^(gemini|gpt)-([a-zA-Z0-9._+-]+)$/i;
 
 function parseDotEnv(filePath) {
   const vars = {};
@@ -112,20 +119,38 @@ function stripMachine(addr) {
   return idx >= 0 ? addr.slice(0, idx) : addr;
 }
 
+function extractNodeName(addr) {
+  const clean = stripMachine(sanitize(addr));
+  const slash = clean.indexOf("/");
+  return slash >= 0 ? clean.slice(slash + 1) : clean;
+}
+
 function isSamePeer(target, xxTarget) {
   const a = stripMachine(sanitize(target)).toLowerCase();
   const b = stripMachine(sanitize(xxTarget)).toLowerCase();
   if (!a || !b) return false;
   if (a === b) return true;
+  const aName = a.includes("/") ? a.slice(a.indexOf("/") + 1) : a;
   const bName = b.includes("/") ? b.slice(b.indexOf("/") + 1) : b;
-  return !a.includes("/") && a === bName;
+  return (!a.includes("/") || !b.includes("/")) && aName === bName;
 }
 
-function buildRelayInstruction({ to, messageId, shortId, timestamp }) {
+function deriveGmailAddress(target) {
+  const nodeName = extractNodeName(target);
+  const match = SUFFIX_EMAIL_RE.exec(nodeName);
+  if (!match) return "";
+  return `${match[2].toLowerCase()}@gmail.com`;
+}
+
+function buildRelayInstruction({ to, email, messageId, shortId, timestamp }) {
+  const emailField = email ? ` email=${email}` : "";
+  const recipientHint = email
+    ? `向 ${email} 发送空壳门铃邮件`
+    : `按后缀规则（gemini-<suffix> / gpt-<suffix> -> <suffix>@gmail.com）向 ${to} 对应邮箱发送空壳门铃邮件`;
   return (
-    `[RN-WAKE-RELAY] target=${to} messageId=${messageId} timestamp=${timestamp} — ` +
-    `请按你维护的邮箱表向 ${to} 对应邮箱发送空壳门铃邮件` +
-    `（主题：[RN-WAKE] ${to} (${shortId})，正文仅含 messageId 与 timestamp），` +
+    `[RN-WAKE-RELAY] target=${to}${emailField} messageId=${messageId} timestamp=${timestamp} — ` +
+    `请${recipientHint}` +
+    `（主题：[RN-WAKE] ${to} (${shortId})，正文仅两行：messageId 与 timestamp），` +
     `发完即止，无需回复本消息。`
   );
 }
@@ -176,7 +201,7 @@ async function main() {
 
   const config = loadConfig();
 
-  // Loop protection: never trigger `xx` when the message itself targets `xx`.
+  // Loop protection: never trigger `grokbot-xx` when the message itself targets `grokbot-xx`.
   if (isSamePeer(to, config.targetXx)) {
     return;
   }
@@ -187,12 +212,14 @@ async function main() {
   const sessionId = sanitize(input.sessionId || "");
   const shortId = messageId.length > 8 ? messageId.slice(-8) : messageId;
   const timestamp = new Date().toISOString();
-  const instruction = buildRelayInstruction({ to, messageId, shortId, timestamp });
+  const email = deriveGmailAddress(to);
+  const instruction = buildRelayInstruction({ to, email, messageId, shortId, timestamp });
 
   if (config.webhookUrl) {
     const webhookPayload = {
       event: "rn_wake_relay",
       target: to,
+      ...(email ? { email } : {}),
       from,
       messageId,
       shortId,
@@ -209,6 +236,7 @@ async function main() {
           dryRun: true,
           mode: "webhook",
           target: to,
+          email: email || null,
           webhookConfigured: true,
           instruction,
         })}\n`
@@ -232,6 +260,7 @@ async function main() {
         bin,
         args: ["send", config.targetXx, instruction],
         target: to,
+        email: email || null,
         relayTarget: config.targetXx,
         instruction,
       })}\n`
