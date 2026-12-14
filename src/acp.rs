@@ -1070,11 +1070,12 @@ fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOptio
         .map(|s| {
             let duplicate = addr_counts.get(s.address.as_str()).copied().unwrap_or(0) > 1;
             let value = if duplicate { format!("{}@{}", s.address, s.machine) } else { s.address.clone() };
-            let name = match (s.person == dir.person && !s.name.is_empty(), duplicate) {
+            let short_label = match (s.person == dir.person && !s.name.is_empty(), duplicate) {
                 (true, false) => s.name.clone(),
                 (true, true) => format!("{}@{}", s.name, s.machine),
                 (false, _) => value.clone(),
             };
+            let name = format!("{short_label} · {}", s.agent);
             let tier_rank = match s.tier {
                 Tier::Push => 0,
                 Tier::Turn => 1,
@@ -1679,26 +1680,26 @@ mod tests {
         let by_value = |v: &str| options.iter().find(|o| o["value"] == v).unwrap();
 
         let google = by_value("hanyi/google");
-        assert_eq!(google["name"], "google");
+        assert_eq!(google["name"], "google · google");
         assert_eq!(google["description"], "google · idle · turn — google ready");
 
         let wr_whq = by_value("hanyi/wr@whq");
-        assert_eq!(wr_whq["name"], "wr@whq");
+        assert_eq!(wr_whq["name"], "wr@whq · cursor");
         assert_eq!(wr_whq["description"], "cursor · idle · turn — cursor ready");
 
         let wr_hlf = by_value("hanyi/wr@hlf");
-        assert_eq!(wr_hlf["name"], "wr@hlf");
+        assert_eq!(wr_hlf["name"], "wr@hlf · cursor");
 
         let alice = by_value("alice/claude");
-        assert_eq!(alice["name"], "alice/claude");
+        assert_eq!(alice["name"], "alice/claude · claude-code");
         assert_eq!(alice["description"], "claude-code · idle · push — acme/api@main — claude-code ready");
 
         let bob_mac = by_value("bob/codex@mac");
-        assert_eq!(bob_mac["name"], "bob/codex@mac");
+        assert_eq!(bob_mac["name"], "bob/codex@mac · codex");
         assert_eq!(bob_mac["description"], "codex · busy · turn — codex ready");
 
         let bob_linux = by_value("bob/codex@linux");
-        assert_eq!(bob_linux["name"], "bob/codex@linux");
+        assert_eq!(bob_linux["name"], "bob/codex@linux · codex");
     }
 
     #[test]
@@ -1775,9 +1776,9 @@ mod tests {
         assert_eq!(options[0]["value"], "auto");
         assert_eq!(options[0]["name"], "Auto");
         assert_eq!(options[1]["value"], "hanyi/api-claude");
-        assert_eq!(options[1]["name"], "api-claude");
+        assert_eq!(options[1]["name"], "api-claude · claude-code");
         assert_eq!(options[3]["value"], "hanyi/chatgpt-2");
-        assert_eq!(options[3]["name"], "chatgpt-2");
+        assert_eq!(options[3]["name"], "chatgpt-2 · chatgpt");
 
         send_rpc(
             &mut client_wr,
