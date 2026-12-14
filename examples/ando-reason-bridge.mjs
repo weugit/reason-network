@@ -45,6 +45,8 @@
  *   ANDO_BRIDGE_CHANNEL_NAME        Routing channel name (default: `bot群聊`, matched first by name)
  *   ANDO_BRIDGE_CHANNEL_ID          Explicit routing channel conversation_id override (default fallback: `5bec3aec-bfa0-40d0-9768-a677ab30f1e0`)
  *   ANDO_BRIDGE_THREAD_TTL_MS       Multi-turn peer thread reuse TTL in ms (default: 21600000 = 6h)
+ *   ANDO_BRIDGE_UNWRAP_T3_ENVELOPE  Unwrap T3 Code ACP XML prompt envelopes & condense giant handoffs (default: `1`)
+ *   ANDO_BRIDGE_MAX_HANDOFF_CHARS   Max chars of condensed T3 Code handoff context appended below user message (default: 3000)
  *   ANDO_BRIDGE_LISTEN_WAIT_SECS    Seconds per `listen` call (default: 300)
  *   ANDO_BRIDGE_REPLY_TIMEOUT_MS    Max wait for Ando agent reply in ms (default: 180000)
  *   ANDO_BRIDGE_POLL_MS             Active-turn fallback poll interval in ms (default: 2500; 0 polling when idle)
@@ -80,6 +82,8 @@ const REPLY_TIMEOUT_MS = clampInt(process.env.ANDO_BRIDGE_REPLY_TIMEOUT_MS, 180_
 const ACTIVE_POLL_MS = clampInt(process.env.ANDO_BRIDGE_POLL_MS, 2_500, 1_000, 15_000);
 const REFRESH_SECS = clampInt(process.env.ANDO_BRIDGE_REFRESH_SECS, 300, 0, 86_400);
 const PEER_THREAD_TTL_MS = clampInt(process.env.ANDO_BRIDGE_THREAD_TTL_MS, 6 * 60 * 60 * 1000, 60_000, 7 * 24 * 60 * 60 * 1000);
+const UNWRAP_T3_ENVELOPE = !/^(0|false|no)$/i.test(String(process.env.ANDO_BRIDGE_UNWRAP_T3_ENVELOPE ?? "1").trim());
+const MAX_HANDOFF_CHARS = clampInt(process.env.ANDO_BRIDGE_MAX_HANDOFF_CHARS, 3_000, 0, 20_000);
 const HTTP_TIMEOUT_MS = 30_000;
 const SEND_TIMEOUT_MS = 30_000;
 const HOOK_TIMEOUT_MS = 10_000;
@@ -701,6 +705,123 @@ function normalizeChannelName(name) {
     .toLowerCase();
 }
 
+function condenseT3Handoff(handoffText, maxChars) {
+  if (!maxChars || maxChars <= 0) return "";
+  const raw = String(handoffText || "").trim();
+  if (!raw) return "";
+
+  // Parse structured `[Historical <role>; <kind>; ...]` blocks so verbose T3 metadata IDs
+  // and `command_execution` noise do not drown out the conversation or blow up Ando/Dot limits.
+  const blockRe = /^\[Historical\s+(user|assistant);\s*([a-zA-Z0-9_-]+);[^\]]*\]\s*$/gim;
+  const matches = [...raw.matchAll(blockRe)];
+  const turns = [];
+
+  if (matches.length > 0) {
+    for (let i = 0; i < matches.length; i += 1) {
+      const m = matches[i];
+      const role = String(m[1] || "").toLowerCase();
+      const kind = String(m[2] || "").toLowerCase();
+      if (kind && kind !== "user_message" && kind !== "assistant_message" && kind !== "message") {
+        continue;
+      }
+      const start = (m.index ?? 0) + m[0].length;
+      const end = i + 1 < matches.length ? (matches[i + 1].index ?? raw.length) : raw.length;
+      const content = raw
+        .slice(start, end)
+        .replace(/^\s+|\s+$/g, "")
+        .replace(/\r\n/g, "\n");
+      if (!content) continue;
+      if (content === "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]") {
+        continue;
+      }
+      const label = role === "user" ? "User" : "Assistant";
+      const clipped = content.length > 800 ? `${content.slice(0, 799)}…` : content;
+      turns.push(`${label}: ${clipped}`);
+    }
+  }
+
+  if (turns.length > 0) {
+    // Keep the newest turns that fit within `maxChars`.
+    const kept = [];
+    let used = 0;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const entry = turns[i];
+      const extra = entry.length + (kept.length > 0 ? 2 : 0);
+      if (kept.length > 0 && used + extra > maxChars) break;
+      if (kept.length === 0 && entry.length > maxChars) {
+        kept.unshift(`${entry.slice(0, Math.max(0, maxChars - 1))}…`);
+        break;
+      }
+      kept.unshift(entry);
+      used += extra;
+    }
+    return kept.join("\n\n");
+  }
+
+  // Fallback for unstructured handoff text: drop boilerplate header lines and keep the recent tail.
+  const cleaned = raw
+    .replace(/^Context handoff[^\n]*\n?/im, "")
+    .replace(/^Provider context handoff\.[^\n]*\n?/im, "")
+    .replace(/^Source item range:[^\n]*\n?/im, "")
+    .replace(/^Recover an omitted item[^\n]*\n?/im, "")
+    .replace(/^Selected \d+ intact items;[^\n]*\n?/im, "")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxChars) return cleaned;
+  return `…${cleaned.slice(-Math.max(0, maxChars - 1))}`;
+}
+
+function normalizeIncomingPrompt(rawBody) {
+  const original = String(rawBody || "").trim();
+  if (!original || !UNWRAP_T3_ENVELOPE) {
+    return { text: original, unwrapped: false, originalLen: original.length };
+  }
+
+  const hasT3Wrapper =
+    /<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/i.test(original) ||
+    /<runtime_info>[\s\S]*?<\/runtime_info>/i.test(original) ||
+    /<workspace_folders>[\s\S]*?<\/workspace_folders>/i.test(original) ||
+    /<pull_request_linking>[\s\S]*?<\/pull_request_linking>/i.test(original);
+
+  if (!hasT3Wrapper) {
+    return { text: original, unwrapped: false, originalLen: original.length };
+  }
+
+  const userReqMatches = [...original.matchAll(/<user_request>([\s\S]*?)<\/user_request>/gi)];
+  if (userReqMatches.length === 0) {
+    return { text: original, unwrapped: false, originalLen: original.length };
+  }
+
+  const inner = String(userReqMatches[userReqMatches.length - 1][1] || "").trim();
+  if (!inner) {
+    return { text: original, unwrapped: false, originalLen: original.length };
+  }
+
+  // Handle T3 Code `Context handoff` / `Recovered context` inside `<user_request>`:
+  // put the actual `User message:` FIRST (so it appears inside Ando's 600-char preview and right after @mention),
+  // followed by a condensed tail of recent thread context.
+  const looksLikeHandoff = /^(?:Context handoff\b|Provider context handoff\.|Recovered context\b)/i.test(inner);
+  if (looksLikeHandoff) {
+    const markerRe = /\r?\nUser message:\r?\n/gi;
+    const markers = [...inner.matchAll(markerRe)];
+    if (markers.length > 0) {
+      const lastMarker = markers[markers.length - 1];
+      const splitIdx = lastMarker.index ?? 0;
+      const handoffPart = inner.slice(0, splitIdx).trim();
+      const userMsg = inner.slice(splitIdx + lastMarker[0].length).trim();
+      if (userMsg) {
+        const condensed = condenseT3Handoff(handoffPart, MAX_HANDOFF_CHARS);
+        const combined = condensed
+          ? `${userMsg}\n\n---\n[Recent thread context]\n${condensed}`
+          : userMsg;
+        return { text: combined, unwrapped: true, originalLen: original.length };
+      }
+    }
+  }
+
+  return { text: inner, unwrapped: true, originalLen: original.length };
+}
+
 function formatChannelMentionPrompt(target, rawPrompt) {
   const safeName = String(target.displayName || target.handle || target.membershipId || "agent")
     .replace(/[|>]/g, " ")
@@ -711,7 +832,7 @@ function formatChannelMentionPrompt(target, rawPrompt) {
   if (body.includes(`<!workspace_membership:${target.membershipId}|`)) {
     return truncateAndoMessage(body);
   }
-  const sep = /[\r\n]/.test(body) || /^(?:#|\*|-|>|```)/.test(body) ? "\n" : " ";
+  const sep = /^(?:#|\*|-|>|```)/.test(body) ? "\n" : " ";
   return truncateAndoMessage(`${mention}${sep}${body}`);
 }
 
@@ -1153,8 +1274,11 @@ async function setDoing(networkBin, slug, doingText) {
 }
 
 function extractSentReasonMessageId(stdout) {
-  const m = String(stdout || "").match(/\b(msg_[A-Za-z0-9_-]+)\b/);
-  return m ? m[1] : "";
+  const s = String(stdout || "");
+  const mExplicit = s.match(/\bmessage\s+id\s+([A-Za-z0-9_-]{8,})\b/i);
+  if (mExplicit) return mExplicit[1];
+  const mLegacy = s.match(/\b(msg_[A-Za-z0-9_-]+)\b/);
+  return mLegacy ? mLegacy[1] : "";
 }
 
 async function sendReasonReply(networkBin, { fromSlug, toAddr, replyToId, body }) {
@@ -1178,12 +1302,23 @@ async function sendReasonReply(networkBin, { fromSlug, toAddr, replyToId, body }
   return res.stdout.trim();
 }
 
-function extractMessageAuthorId(msg) {
-  if (!msg || typeof msg !== "object") return "";
+function extractMessageAuthorId(msg, related = null) {
+  if (!msg || typeof msg !== "object") {
+    if (!related || typeof related !== "object") return "";
+    return String(
+      related.author_workspace_membership_id ||
+        related.actor_workspace_membership_id ||
+        ""
+    ).trim();
+  }
   return String(
     msg.author_workspace_membership_id ||
       msg.authorWorkspaceMembershipId ||
       msg.author_id ||
+      msg.author?.workspace_membership_id ||
+      msg.author?.id ||
+      related?.author_workspace_membership_id ||
+      related?.actor_workspace_membership_id ||
       ""
   ).trim();
 }
@@ -1206,6 +1341,23 @@ async function fetchFullAndoMessage(creds, messageId) {
   return res?.data || res;
 }
 
+function hasCompetingPendingTurn(turn) {
+  for (const other of pendingTurns) {
+    if (other === turn || other.settled) continue;
+    if (
+      other.conversationId &&
+      turn.conversationId &&
+      other.conversationId === turn.conversationId &&
+      other.targetMembershipId &&
+      turn.targetMembershipId &&
+      other.targetMembershipId === turn.targetMembershipId
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function matchesPendingTurn(turn, { conversationId, messageId, authorId, threadRootId, createdAtMs }) {
   if (turn.settled) return false;
   if (!authorId || authorId === turn.selfMembershipId) return false;
@@ -1223,9 +1375,15 @@ function matchesPendingTurn(turn, { conversationId, messageId, authorId, threadR
     return false;
   }
 
-  // Strict thread filtering in shared channels so concurrent threads / other chats never cross-talk.
+  // Strict thread filtering in shared channels so concurrent threads / other chats never cross-talk,
+  // while still accepting top-level replies from connected agents (e.g., ChatGPT Dot) that always
+  // reply in the main channel instead of inside a thread when no competing turn for the same target exists.
   if (turn.requireThreadRootId) {
-    if (!threadRootId || threadRootId !== turn.requireThreadRootId) return false;
+    if (threadRootId) {
+      if (threadRootId !== turn.requireThreadRootId) return false;
+    } else if (!turn.allowTopLevelFallback || !turn.sentMessageId || hasCompetingPendingTurn(turn)) {
+      return false;
+    }
   } else if (turn.isSharedChannel) {
     if (threadRootId) {
       if (!turn.sentMessageId || threadRootId !== turn.sentMessageId) return false;
@@ -1305,6 +1463,7 @@ async function tryDeliverCandidateToTurn(creds, turn, candidate) {
     replyMessageId: messageId,
     conversationId: fullConvId || turn.conversationId,
     threadRootId: fullThreadRootId || turn.threadRootId || turn.sentMessageId,
+    repliedInThread: Boolean(fullThreadRootId),
     authorName: String(fullMsg?.author_name || candidate.author_name || turn.targetDisplayName || "").trim(),
     reply: text,
   });
@@ -1324,7 +1483,7 @@ async function handleRealtimePayload(creds, payload) {
   const messageId = String(related.message_id || obj.id || "").trim();
   const conversationId = String(related.conversation_id || obj.conversation_id || "").trim();
   const threadRootId = String(related.thread_root_message_id || obj.thread_root_id || "").trim();
-  const authorId = extractMessageAuthorId(obj);
+  const authorId = extractMessageAuthorId(obj, related);
   const createdAt = obj.created_at || payload.created_at || null;
 
   if (!messageId || !authorId || authorId === creds.agentMembershipId) {
@@ -1586,14 +1745,24 @@ function startRealtimeLoop(creds) {
 
 async function askAndoTarget(creds, target, msg, routingChannel = null) {
   const startedAt = Date.now();
-  const cleanPrompt = truncateAndoMessage(msg.body || "");
   const slug = target.slug;
+  const normalized = normalizeIncomingPrompt(msg.body || "");
+  if (normalized.unwrapped) {
+    log(
+      "INFO",
+      `[${slug}] unwrapped T3 Code prompt envelope (${normalized.originalLen} -> ${normalized.text.length} chars)`
+    );
+  }
+  const promptText = normalized.text;
+  const cleanPrompt = truncateAndoMessage(promptText);
   const useSharedChannel = target.kind === "agent" && Boolean(routingChannel?.conversationId);
   const isSharedChannel = target.kind === "channel" || useSharedChannel;
 
   // Check if incoming Reason message continues an earlier mapped Ando thread:
   // 1) Explicit `--reply-to` mapping in threadMap;
   // 2) Same Reason peer session -> same Ando agent thread in peerThreadMap (keeps multi-turn neat in #bot群聊).
+  // Skip thread reuse when the earlier turn's target replied at top-level (e.g., ChatGPT Dot),
+  // because posting follow-ups into an empty side thread disconnects them from the top-level reply.
   const expectedConvId =
     target.kind === "channel"
       ? target.conversationId
@@ -1602,7 +1771,9 @@ async function askAndoTarget(creds, target, msg, routingChannel = null) {
         : "";
   let mappedThread = msg.replyTo ? threadMap.get(msg.replyTo) || null : null;
   if (mappedThread) {
-    if (expectedConvId && mappedThread.conversationId !== expectedConvId) {
+    if (mappedThread.repliedInThread === false) {
+      mappedThread = null;
+    } else if (expectedConvId && mappedThread.conversationId !== expectedConvId) {
       mappedThread = null;
     } else if (
       target.kind === "agent" &&
@@ -1612,7 +1783,7 @@ async function askAndoTarget(creds, target, msg, routingChannel = null) {
       mappedThread = null;
     }
   }
-  if (!mappedThread && useSharedChannel && msg.from) {
+  if (!mappedThread && useSharedChannel && msg.from && target.managementKind !== "connected_agent") {
     const peerThread = getPeerThreadMapping(slug, msg.from, routingChannel.conversationId);
     if (peerThread) {
       mappedThread = peerThread;
@@ -1675,6 +1846,7 @@ async function askAndoTarget(creds, target, msg, routingChannel = null) {
     targetDisplayName: target.displayName,
     conversationId: knownConvId,
     isSharedChannel,
+    allowTopLevelFallback: useSharedChannel && Boolean(target.membershipId),
     sentMessageId: "",
     threadRootId: "",
     requireThreadRootId: plannedThreadRoot,
@@ -1696,7 +1868,7 @@ async function askAndoTarget(creds, target, msg, routingChannel = null) {
   try {
     const idempotencyKey = crypto.randomUUID();
     if (useSharedChannel) {
-      const channelPrompt = formatChannelMentionPrompt(target, msg.body || "");
+      const channelPrompt = formatChannelMentionPrompt(target, promptText);
       const postTopLevel = async (key) => {
         try {
           return await callAndoMcp(creds, "send_message", {
@@ -1799,9 +1971,10 @@ async function askAndoTarget(creds, target, msg, routingChannel = null) {
       andoMessageId: sentMsgId,
       threadRootId: activeThreadRoot,
       targetMembershipId: target.kind === "agent" ? target.membershipId : "",
+      repliedInThread: target.managementKind === "connected_agent" ? false : undefined,
     });
   }
-  if (useSharedChannel && msg.from && sentConvId && activeThreadRoot) {
+  if (useSharedChannel && msg.from && sentConvId && activeThreadRoot && target.managementKind !== "connected_agent") {
     rememberPeerThreadMapping(slug, msg.from, {
       conversationId: sentConvId,
       threadRootId: activeThreadRoot,
@@ -1856,8 +2029,9 @@ async function askAndoTarget(creds, target, msg, routingChannel = null) {
           }
         }
 
-        // Check top-level conversation messages when not restricted to an existing thread.
-        if (!turn.settled && !turn.requireThreadRootId && turn.conversationId) {
+        // Check top-level conversation messages when not restricted to an existing thread,
+        // or as fallback for targets (such as ChatGPT Dot) that reply in the main channel.
+        if (!turn.settled && (!turn.requireThreadRootId || turn.allowTopLevelFallback) && turn.conversationId) {
           const listRes = await callAndoMcp(creds, "list_conversation_messages", {
             conversation_id: turn.conversationId,
             limit: 15,
@@ -1945,13 +2119,18 @@ async function handleIncomingReasonMessage(ctx, target, msg) {
         andoMessageId: askResult.replyMessageId || askResult.threadRootId,
         threadRootId: askResult.threadRootId,
         targetMembershipId: target.kind === "agent" ? target.membershipId : "",
+        repliedInThread: askResult.ok ? Boolean(askResult.repliedInThread) : undefined,
       });
     }
     if (routingChannel?.conversationId && msg.from && askResult.conversationId && askResult.threadRootId) {
-      rememberPeerThreadMapping(slug, msg.from, {
-        conversationId: askResult.conversationId,
-        threadRootId: askResult.threadRootId,
-      });
+      if (askResult.ok && askResult.repliedInThread === false) {
+        clearPeerThreadMapping(slug, msg.from);
+      } else if (askResult.ok && askResult.repliedInThread === true) {
+        rememberPeerThreadMapping(slug, msg.from, {
+          conversationId: askResult.conversationId,
+          threadRootId: askResult.threadRootId,
+        });
+      }
     }
     const replyBytes = Buffer.byteLength(askResult.reply || "", "utf8");
     log(
