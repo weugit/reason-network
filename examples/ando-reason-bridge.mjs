@@ -11,7 +11,8 @@
  *   2. Ensures membership in the shared routing channel (default `#bot群聊`, joining via
  *      `join_conversation` if needed) so human teammates can follow conversations live in Ando.
  *   3. Discovers workspace agents via Ando MCP (`list_workspace_members`, excluding this bridge's
- *      own `agent_membership_id`; by default bridges only `managed_agent`s such as `ando-an-*`).
+ *      own `agent_membership_id`; by default bridges all `managed_agent`s such as `ando-an-*`
+ *      plus ChatGPT/OpenAI/Dot `connected_agent`s while excluding `grokbot` connected agents).
  *   4. Normalizes each target into a Reason Network session slug (`ando-<slug>`), and runs a
  *      supervised `reason-network listen --as ando-<slug> --wait <secs>` loop with exponential
  *      backoff, clean child environment, `cwd = ~`, and descriptive `doing` status.
@@ -49,7 +50,7 @@
  *   ANDO_BRIDGE_POLL_MS             Active-turn fallback poll interval in ms (default: 2500; 0 polling when idle)
  *   ANDO_BRIDGE_REFRESH_SECS        Re-discover Ando agents interval in seconds (default: 300, 0 disables)
  *   ANDO_BRIDGE_ONLY                Optional comma-separated agent names, handles, slugs, or membership IDs to bridge
- *   ANDO_BRIDGE_INCLUDE_CONNECTED   Set to `1` to also bridge connected agents (default: `0`, only managed agents)
+ *   ANDO_BRIDGE_INCLUDE_CONNECTED   Set to `1` to bridge all connected agents including grokbot (default: `0`, managed + ChatGPT/Dot only)
  *   ANDO_BRIDGE_ENABLE_REALTIME     Set to `0` to disable Realtime WebSocket and use active-turn polling only (default: `1`)
  *   ANDO_BRIDGE_DM_THREADS          Set to `1` to reply in Ando DM threads when `ANDO_BRIDGE_ROUTE_MODE=dm` (default: `0`)
  *   ANDO_BRIDGE_ENABLE_INBOUND      Direction A toggle: set to `1` to enable inbound Ando -> Reason forwarding (default: `0`, disabled)
@@ -83,8 +84,10 @@ const HTTP_TIMEOUT_MS = 30_000;
 const SEND_TIMEOUT_MS = 30_000;
 const HOOK_TIMEOUT_MS = 10_000;
 
-// Default: bridge only managed_agent targets (ando-an-*); opt-in connected agents via ANDO_BRIDGE_INCLUDE_CONNECTED=1.
+// Default: bridge all managed_agent targets (ando-an-*) plus ChatGPT/OpenAI/Dot connected_agents
+// (excluding grokbot connected agents); opt-in all connected agents via ANDO_BRIDGE_INCLUDE_CONNECTED=1.
 const INCLUDE_CONNECTED = /^(1|true|yes)$/i.test(String(process.env.ANDO_BRIDGE_INCLUDE_CONNECTED ?? "0").trim());
+const ALLOWED_CONNECTED_AGENT_RE = /(?:^|[^a-z0-9])(?:chatgpt|openai|dot)(?:$|[^a-z0-9])/i;
 const ENABLE_REALTIME = !/^(0|false|no)$/i.test(String(process.env.ANDO_BRIDGE_ENABLE_REALTIME ?? "1").trim());
 const DM_THREADS = /^(1|true|yes)$/i.test(String(process.env.ANDO_BRIDGE_DM_THREADS ?? "0").trim());
 
@@ -921,6 +924,20 @@ function buildFilterSet() {
   );
 }
 
+function shouldBridgeAgentMember({ managementKind, harness, displayName, handle, roleName }) {
+  if (INCLUDE_CONNECTED) return true;
+  const kind = String(managementKind || "").trim().toLowerCase();
+  if (kind === "managed_agent") return true;
+  if (kind !== "connected_agent") return false;
+  const harnessLower = String(harness || "").trim().toLowerCase();
+  if (harnessLower === "grokbot" || harnessLower.includes("grokbot")) return false;
+  const searchable = [displayName, handle, roleName, harness]
+    .map((v) => String(v || "").trim())
+    .filter(Boolean)
+    .join(" ");
+  return ALLOWED_CONNECTED_AGENT_RE.test(searchable);
+}
+
 async function discoverAndoTargets(creds, options = {}) {
   const { allowFallback = true } = options;
   const filterSet = buildFilterSet();
@@ -942,16 +959,20 @@ async function discoverAndoTargets(creds, options = {}) {
         const principalType = String(item.principal_type || item.identity_type || item.member_type || "agent").toLowerCase();
         if (principalType !== "agent") continue;
         const managementKind = String(item.management_kind || "").toLowerCase();
-        if (!INCLUDE_CONNECTED && managementKind !== "managed_agent") continue;
+        const displayName = String(item.display_name || item.handle || membershipId).trim();
+        const handle = String(item.handle || "").trim();
+        const roleName = String(item.role_name || "").trim();
+        const harness = String(item.harness || "").trim();
+        if (!shouldBridgeAgentMember({ managementKind, harness, displayName, handle, roleName })) continue;
 
         discoveredAgents.set(membershipId, {
           kind: "agent",
           membershipId,
-          displayName: String(item.display_name || item.handle || membershipId).trim(),
-          handle: String(item.handle || "").trim(),
-          roleName: String(item.role_name || "").trim(),
+          displayName,
+          handle,
+          roleName,
           managementKind: managementKind || "agent",
-          harness: String(item.harness || "").trim(),
+          harness,
         });
       }
       const hasMore = Boolean(res?.page?.has_more);
@@ -993,16 +1014,20 @@ async function discoverAndoTargets(creds, options = {}) {
               detail = null;
             }
             const managementKind = String(detail?.management_kind || "").toLowerCase();
-            if (!INCLUDE_CONNECTED && managementKind !== "managed_agent") continue;
+            const displayName = String(detail?.display_name || m.display_name || m.handle || mId).trim();
+            const handle = String(detail?.handle || m.handle || "").trim();
+            const roleName = String(detail?.role_name || m.role_name || "").trim();
+            const harness = String(detail?.harness || "").trim();
+            if (!shouldBridgeAgentMember({ managementKind, harness, displayName, handle, roleName })) continue;
 
             discoveredAgents.set(mId, {
               kind: "agent",
               membershipId: mId,
-              displayName: String(detail?.display_name || m.display_name || m.handle || mId).trim(),
-              handle: String(detail?.handle || m.handle || "").trim(),
-              roleName: String(detail?.role_name || m.role_name || "").trim(),
+              displayName,
+              handle,
+              roleName,
               managementKind: managementKind || "agent",
-              harness: String(detail?.harness || "").trim(),
+              harness,
             });
           }
         } catch {
@@ -2032,11 +2057,47 @@ function startTargetWorker(ctx, target) {
   });
 }
 
+async function ensureTargetsInRoutingChannel(creds, routingChannel, targets) {
+  if (!routingChannel?.conversationId || !Array.isArray(targets) || targets.length === 0) return;
+  const agentTargets = targets.filter((t) => t && t.kind === "agent" && t.membershipId);
+  if (agentTargets.length === 0) return;
+
+  try {
+    const memRes = await callAndoMcp(creds, "list_conversation_members", {
+      conversation_id: routingChannel.conversationId,
+    });
+    const members = Array.isArray(memRes?.items) ? memRes.items : [];
+    const existingIds = new Set(
+      members
+        .map((m) => String(m.workspace_membership_id || m.workspaceMembershipId || m.id || "").trim())
+        .filter(Boolean)
+    );
+    const missing = agentTargets.filter((t) => !existingIds.has(t.membershipId));
+    if (missing.length === 0) return;
+
+    const addRes = await callAndoMcp(creds, "add_to_conversation", {
+      conversation_id: routingChannel.conversationId,
+      membership_ids: missing.map((t) => t.membershipId),
+    });
+    const addedIds = Array.isArray(addRes?.added_membership_ids) ? addRes.added_membership_ids : [];
+    log(
+      "INFO",
+      `[route] Added ${addedIds.length || missing.length} agent(s) to #${routingChannel.name}: [${missing.map((t) => t.slug).join(", ")}]`
+    );
+  } catch (err) {
+    log("WARN", `[route] Failed to ensure target agents in #${routingChannel.name}: ${oneLine(err.message)}`);
+  }
+}
+
 async function discoverAndStartWorkers(ctx, options = {}) {
   const targets = await discoverAndoTargets(ctx.creds, options);
   if (targets.length === 0) {
     log("WARN", "No Ando agents or writable channels discovered yet.");
     return 0;
+  }
+  const newTargets = targets.filter((t) => !workers.has(t.slug));
+  if (newTargets.length > 0 && ctx.routingChannel?.conversationId) {
+    await ensureTargetsInRoutingChannel(ctx.creds, ctx.routingChannel, newTargets);
   }
   for (const target of targets) {
     if (!workers.has(target.slug)) {
