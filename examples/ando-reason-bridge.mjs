@@ -8,21 +8,25 @@
  * How it works (Direction B: Reason Network -> Ando):
  *   1. Loads saved Ando agent credentials from `~/.config/ando/agents/<agent_membership_id>.json`
  *      (never logs or prints `api_key`, tokens, or realtime tickets).
- *   2. Discovers workspace agents via Ando MCP (`list_workspace_members`, excluding this bridge's
- *      own `agent_membership_id`, with fallback to channel membership discovery if needed).
- *   3. Normalizes each target into a Reason Network session slug (`ando-<slug>`), and runs a
+ *   2. Ensures membership in the shared routing channel (default `#bot群聊`, joining via
+ *      `join_conversation` if needed) so human teammates can follow conversations live in Ando.
+ *   3. Discovers workspace agents via Ando MCP (`list_workspace_members`, excluding this bridge's
+ *      own `agent_membership_id`; by default bridges only `managed_agent`s such as `ando-an-*`).
+ *   4. Normalizes each target into a Reason Network session slug (`ando-<slug>`), and runs a
  *      supervised `reason-network listen --as ando-<slug> --wait <secs>` loop with exponential
  *      backoff, clean child environment, `cwd = ~`, and descriptive `doing` status.
- *   4. Maintains one shared Ando Realtime WebSocket (`wss://realtime.ando.so/link?...` via
+ *   5. Maintains one shared Ando Realtime WebSocket (`wss://realtime.ando.so/link?...` via
  *      `POST https://api.ando.so/v1/realtime/connections`, Node 22+ built-in `WebSocket`) with
  *      ordered acknowledgements, cursor persistence, and automatic reconnect.
- *   5. On an incoming Reason Network message:
- *      - Sends the prompt to the target Ando agent via MCP `send_direct_message` (or `send_message`
- *        / `reply_to_message` for channel targets and mapped threads, respecting Ando's 40,000-char
- *        message limit).
+ *   6. On an incoming Reason Network message:
+ *      - Posts the prompt into the routing channel (`#bot群聊`) with an explicit Ando mention
+ *        (`<!workspace_membership:ID|Display Name>`) via `send_message` (or `reply_to_message`
+ *        in the same thread for multi-turn conversations, respecting Ando's 40,000-char limit),
+ *        or via `send_direct_message` when `ANDO_BRIDGE_ROUTE_MODE=dm`.
  *      - Waits for the target Ando agent's reply via Realtime WebSocket + active-turn-only MCP
- *        polling fallback (0 polling when idle!), strictly ignoring self-authored messages and
- *        fetching full text via `get_message` when truncated, with timeout protection.
+ *        polling fallback (0 polling when idle!), strictly filtering by target `agent_membership_id`,
+ *        conversation, thread root, and post-send timestamp so bridge/other-bot messages are never
+ *        mis-delivered, fetching full text via `get_message` when truncated.
  *      - Sends the reply back to `from` via UTF-8 stdin pipe:
  *        `reason-network send <from> --from ando-<slug> --reply-to <id> -`
  *        with 60 KiB UTF-8-safe truncation and readable error fallback.
@@ -36,14 +40,18 @@
  *   ANDO_BRIDGE_MCP_URL             Override Ando MCP URL (default: from credential file or https://mcp.ando.so/mcp)
  *   ANDO_BRIDGE_API_BASE            Override Ando REST API base URL (default: https://api.ando.so)
  *   ANDO_BRIDGE_NETWORK_BIN         Path to `reason-network` executable
+ *   ANDO_BRIDGE_ROUTE_MODE          `channel` (default, routes via shared channel with @mention) or `dm`
+ *   ANDO_BRIDGE_CHANNEL_NAME        Routing channel name (default: `bot群聊`, matched first by name)
+ *   ANDO_BRIDGE_CHANNEL_ID          Explicit routing channel conversation_id override (default fallback: `5bec3aec-bfa0-40d0-9768-a677ab30f1e0`)
+ *   ANDO_BRIDGE_THREAD_TTL_MS       Multi-turn peer thread reuse TTL in ms (default: 21600000 = 6h)
  *   ANDO_BRIDGE_LISTEN_WAIT_SECS    Seconds per `listen` call (default: 300)
  *   ANDO_BRIDGE_REPLY_TIMEOUT_MS    Max wait for Ando agent reply in ms (default: 180000)
  *   ANDO_BRIDGE_POLL_MS             Active-turn fallback poll interval in ms (default: 2500; 0 polling when idle)
  *   ANDO_BRIDGE_REFRESH_SECS        Re-discover Ando agents interval in seconds (default: 300, 0 disables)
  *   ANDO_BRIDGE_ONLY                Optional comma-separated agent names, handles, slugs, or membership IDs to bridge
- *   ANDO_BRIDGE_INCLUDE_CONNECTED   Set to `0` to bridge only managed Ando agents (default: `1`, includes connected agents)
+ *   ANDO_BRIDGE_INCLUDE_CONNECTED   Set to `1` to also bridge connected agents (default: `0`, only managed agents)
  *   ANDO_BRIDGE_ENABLE_REALTIME     Set to `0` to disable Realtime WebSocket and use active-turn polling only (default: `1`)
- *   ANDO_BRIDGE_DM_THREADS          Set to `1` to reply in Ando DM threads when Reason `--reply-to` is present (default: `0`)
+ *   ANDO_BRIDGE_DM_THREADS          Set to `1` to reply in Ando DM threads when `ANDO_BRIDGE_ROUTE_MODE=dm` (default: `0`)
  *   ANDO_BRIDGE_ENABLE_INBOUND      Direction A toggle: set to `1` to enable inbound Ando -> Reason forwarding (default: `0`, disabled)
  *   ANDO_BRIDGE_INBOUND_TARGET      Target Reason Network peer when Direction A is explicitly enabled (default: empty)
  *   ANDO_BRIDGE_LOG_FILE            Log file path (default: ~/.reason/acp/ando-reason-bridge.log)
@@ -63,17 +71,27 @@ const DEFAULT_LOG_FILE = path.join(ACP_DIR, "ando-reason-bridge.log");
 const DEFAULT_PID_FILE = path.join(ACP_DIR, "ando-reason-bridge.pid");
 const DEFAULT_CURSOR_FILE = path.join(ACP_DIR, "ando-realtime.cursor");
 
+const DEFAULT_CHANNEL_NAME = "bot群聊";
+const DEFAULT_CHANNEL_ID = "5bec3aec-bfa0-40d0-9768-a677ab30f1e0";
+
 const LISTEN_WAIT_SECS = clampInt(process.env.ANDO_BRIDGE_LISTEN_WAIT_SECS, 300, 15, 600);
 const REPLY_TIMEOUT_MS = clampInt(process.env.ANDO_BRIDGE_REPLY_TIMEOUT_MS, 180_000, 10_000, 600_000);
 const ACTIVE_POLL_MS = clampInt(process.env.ANDO_BRIDGE_POLL_MS, 2_500, 1_000, 15_000);
 const REFRESH_SECS = clampInt(process.env.ANDO_BRIDGE_REFRESH_SECS, 300, 0, 86_400);
+const PEER_THREAD_TTL_MS = clampInt(process.env.ANDO_BRIDGE_THREAD_TTL_MS, 6 * 60 * 60 * 1000, 60_000, 7 * 24 * 60 * 60 * 1000);
 const HTTP_TIMEOUT_MS = 30_000;
 const SEND_TIMEOUT_MS = 30_000;
 const HOOK_TIMEOUT_MS = 10_000;
 
-const INCLUDE_CONNECTED = !/^(0|false|no)$/i.test(String(process.env.ANDO_BRIDGE_INCLUDE_CONNECTED ?? "1").trim());
+// Default: bridge only managed_agent targets (ando-an-*); opt-in connected agents via ANDO_BRIDGE_INCLUDE_CONNECTED=1.
+const INCLUDE_CONNECTED = /^(1|true|yes)$/i.test(String(process.env.ANDO_BRIDGE_INCLUDE_CONNECTED ?? "0").trim());
 const ENABLE_REALTIME = !/^(0|false|no)$/i.test(String(process.env.ANDO_BRIDGE_ENABLE_REALTIME ?? "1").trim());
 const DM_THREADS = /^(1|true|yes)$/i.test(String(process.env.ANDO_BRIDGE_DM_THREADS ?? "0").trim());
+
+// Default: route agent conversations through public channel `#bot群聊` so human teammates can observe live.
+const ROUTE_MODE = String(process.env.ANDO_BRIDGE_ROUTE_MODE || "channel").trim().toLowerCase();
+const CHANNEL_ID_OVERRIDE = (process.env.ANDO_BRIDGE_CHANNEL_ID || "").trim();
+const CHANNEL_NAME_OVERRIDE = (process.env.ANDO_BRIDGE_CHANNEL_NAME || "").trim();
 
 // Direction A (Ando -> Reason Network inbound) is OFF by default for safety.
 const ENABLE_INBOUND = /^(1|true|yes)$/i.test(String(process.env.ANDO_BRIDGE_ENABLE_INBOUND ?? "0").trim());
@@ -114,7 +132,9 @@ const activeChildren = new Set();
 const workers = new Map();
 const pendingTurns = new Set();
 const agentDmCache = new Map(); // agentMembershipId -> conversationId
-const threadMap = new Map(); // reasonMsgId -> { conversationId, andoMessageId, threadRootId }
+const threadMap = new Map(); // reasonMsgId -> { conversationId, andoMessageId, threadRootId, targetMembershipId }
+const peerThreadMap = new Map(); // `${slug}::${peer}` -> { conversationId, threadRootId, updatedAtMs }
+const deliveredAndoMessageIds = new Set();
 const seenRealtimeEventIds = new Set();
 const runtimeSecrets = new Set();
 
@@ -620,6 +640,78 @@ function rememberThreadMapping(reasonMsgId, mapping) {
   threadMap.set(reasonMsgId, mapping);
 }
 
+function peerThreadKey(slug, fromAddr) {
+  const peer = stripMachine(fromAddr).trim().toLowerCase();
+  if (!slug || !peer) return "";
+  return `${String(slug).toLowerCase()}::${peer}`;
+}
+
+function getPeerThreadMapping(slug, fromAddr, expectedConvId) {
+  const key = peerThreadKey(slug, fromAddr);
+  if (!key) return null;
+  const entry = peerThreadMap.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.updatedAtMs > PEER_THREAD_TTL_MS) {
+    peerThreadMap.delete(key);
+    return null;
+  }
+  if (expectedConvId && entry.conversationId !== expectedConvId) {
+    return null;
+  }
+  return entry;
+}
+
+function rememberPeerThreadMapping(slug, fromAddr, { conversationId, threadRootId }) {
+  const key = peerThreadKey(slug, fromAddr);
+  if (!key || !conversationId || !threadRootId) return;
+  if (peerThreadMap.has(key)) {
+    peerThreadMap.delete(key);
+  } else if (peerThreadMap.size >= MAX_THREAD_MAP_ENTRIES) {
+    const oldestKey = peerThreadMap.keys().next().value;
+    if (oldestKey) peerThreadMap.delete(oldestKey);
+  }
+  peerThreadMap.set(key, {
+    conversationId,
+    threadRootId,
+    updatedAtMs: Date.now(),
+  });
+}
+
+function clearPeerThreadMapping(slug, fromAddr) {
+  const key = peerThreadKey(slug, fromAddr);
+  if (key) peerThreadMap.delete(key);
+}
+
+function rememberDeliveredMessage(messageId) {
+  if (!messageId) return;
+  if (deliveredAndoMessageIds.size >= MAX_DEDUP_EVENT_IDS) {
+    const oldest = deliveredAndoMessageIds.values().next().value;
+    if (oldest) deliveredAndoMessageIds.delete(oldest);
+  }
+  deliveredAndoMessageIds.add(messageId);
+}
+
+function normalizeChannelName(name) {
+  return String(name || "")
+    .trim()
+    .replace(/^#+/, "")
+    .toLowerCase();
+}
+
+function formatChannelMentionPrompt(target, rawPrompt) {
+  const safeName = String(target.displayName || target.handle || target.membershipId || "agent")
+    .replace(/[|>]/g, " ")
+    .trim();
+  const mention = `<!workspace_membership:${target.membershipId}|${safeName}>`;
+  const body = String(rawPrompt || "").trim();
+  if (!body) return mention;
+  if (body.includes(`<!workspace_membership:${target.membershipId}|`)) {
+    return truncateAndoMessage(body);
+  }
+  const sep = /[\r\n]/.test(body) || /^(?:#|\*|-|>|```)/.test(body) ? "\n" : " ";
+  return truncateAndoMessage(`${mention}${sep}${body}`);
+}
+
 function rememberRealtimeEvent(eventId) {
   if (!eventId) return false;
   if (seenRealtimeEventIds.has(eventId)) return true;
@@ -741,6 +833,83 @@ async function verifyAndoIdentity(creds) {
   return identity;
 }
 
+async function ensureRoutingChannel(creds) {
+  if (ROUTE_MODE === "dm") {
+    log("INFO", "[route] ANDO_BRIDGE_ROUTE_MODE=dm; routing agent turns via direct messages.");
+    return null;
+  }
+
+  const channels = [];
+  let cursor = null;
+  for (let page = 0; page < 20; page += 1) {
+    const args = { kind: "channel", limit: 100 };
+    if (cursor) args.cursor = cursor;
+    const res = await callAndoMcp(creds, "list_conversations", args);
+    const items = Array.isArray(res?.items) ? res.items : Array.isArray(res?.data?.items) ? res.data.items : [];
+    for (const item of items) {
+      if (item && typeof item === "object" && !item.archived) {
+        channels.push(item);
+      }
+    }
+    const hasMore = Boolean(res?.page?.has_more);
+    const nextCursor = res?.page?.next_cursor || null;
+    if (!hasMore || !nextCursor) break;
+    cursor = nextCursor;
+  }
+
+  const findById = (id) =>
+    channels.find((c) => String(c.conversation_id || c.id || "").trim() === id) || null;
+  const findByName = (name) => {
+    const want = normalizeChannelName(name);
+    if (!want) return null;
+    return (
+      channels.find(
+        (c) => normalizeChannelName(c.name) === want || normalizeChannelName(c.canonical_name) === want
+      ) || null
+    );
+  };
+
+  let matched = null;
+  let conversationId = "";
+  let channelName = "";
+
+  if (CHANNEL_ID_OVERRIDE) {
+    matched = findById(CHANNEL_ID_OVERRIDE);
+    conversationId = CHANNEL_ID_OVERRIDE;
+    channelName = String(matched?.name || matched?.canonical_name || CHANNEL_NAME_OVERRIDE || CHANNEL_ID_OVERRIDE).trim();
+  } else if (CHANNEL_NAME_OVERRIDE) {
+    matched = findByName(CHANNEL_NAME_OVERRIDE);
+    if (!matched) {
+      const available = channels.map((c) => `#${c.name || c.canonical_name || c.conversation_id}`).join(", ");
+      throw new Error(
+        `Routing channel "${CHANNEL_NAME_OVERRIDE}" not found in workspace (available: ${available || "none"})`
+      );
+    }
+    conversationId = String(matched.conversation_id || matched.id || "").trim();
+    channelName = String(matched.name || matched.canonical_name || CHANNEL_NAME_OVERRIDE).trim();
+  } else {
+    // Default: prefer matching by name `bot群聊`, falling back to known default chatId.
+    matched = findByName(DEFAULT_CHANNEL_NAME) || findById(DEFAULT_CHANNEL_ID);
+    conversationId = String(matched?.conversation_id || matched?.id || DEFAULT_CHANNEL_ID).trim();
+    channelName = String(matched?.name || matched?.canonical_name || DEFAULT_CHANNEL_NAME).trim();
+  }
+
+  let joinedNow = false;
+  if (!matched || matched.joined !== true || matched.can_post === false) {
+    await callAndoMcp(creds, "join_conversation", { conversation_id: conversationId });
+    joinedNow = true;
+  }
+
+  log(
+    "INFO",
+    `[route] Routing channel ready: #${channelName} (id=${conversationId}, membership=${joinedNow ? "joined-now" : "already-joined"})`
+  );
+  return {
+    conversationId,
+    name: channelName,
+  };
+}
+
 function buildFilterSet() {
   const raw = (process.env.ANDO_BRIDGE_ONLY || "").trim();
   if (!raw) return null;
@@ -752,11 +921,13 @@ function buildFilterSet() {
   );
 }
 
-async function discoverAndoTargets(creds) {
+async function discoverAndoTargets(creds, options = {}) {
+  const { allowFallback = true } = options;
   const filterSet = buildFilterSet();
   const discoveredAgents = new Map();
 
   // 1. Primary: discover workspace agents via list_workspace_members (paginated).
+  let primarySucceeded = false;
   try {
     let cursor = null;
     for (let page = 0; page < 20; page += 1) {
@@ -771,7 +942,7 @@ async function discoverAndoTargets(creds) {
         const principalType = String(item.principal_type || item.identity_type || item.member_type || "agent").toLowerCase();
         if (principalType !== "agent") continue;
         const managementKind = String(item.management_kind || "").toLowerCase();
-        if (!INCLUDE_CONNECTED && managementKind === "connected_agent") continue;
+        if (!INCLUDE_CONNECTED && managementKind !== "managed_agent") continue;
 
         discoveredAgents.set(membershipId, {
           kind: "agent",
@@ -788,18 +959,22 @@ async function discoverAndoTargets(creds) {
       if (!hasMore || !nextCursor) break;
       cursor = nextCursor;
     }
+    primarySucceeded = true;
   } catch (err) {
+    if (!allowFallback) {
+      throw err;
+    }
     log("WARN", `list_workspace_members discovery failed, trying conversation fallback: ${oneLine(err.message)}`);
   }
 
-  // 2. Fallback: inspect visible conversations & their members if workspace listing returned nothing.
-  if (discoveredAgents.size === 0) {
+  // 2. Fallback: inspect visible non-bridge conversations & verify member metadata if primary failed.
+  if (!primarySucceeded && discoveredAgents.size === 0) {
     try {
       const convRes = await callAndoMcp(creds, "list_conversations", { limit: 100 });
       const conversations = Array.isArray(convRes?.items) ? convRes.items : [];
       for (const conv of conversations) {
         const convId = String(conv?.conversation_id || conv?.id || "").trim();
-        if (!convId || conv?.archived) continue;
+        if (!convId || conv?.archived || conv?.is_bridge) continue;
         try {
           const memRes = await callAndoMcp(creds, "list_conversation_members", { conversation_id: convId });
           const members = Array.isArray(memRes?.items) ? memRes.items : [];
@@ -807,17 +982,28 @@ async function discoverAndoTargets(creds) {
             const mId = String(m.workspaceMembershipId || m.workspace_membership_id || m.id || "").trim();
             const mType = String(m.member_type || m.principal_type || "").toLowerCase();
             if (!mId || mId === creds.agentMembershipId || mType !== "agent") continue;
-            if (!discoveredAgents.has(mId)) {
-              discoveredAgents.set(mId, {
-                kind: "agent",
-                membershipId: mId,
-                displayName: String(m.display_name || m.handle || mId).trim(),
-                handle: String(m.handle || "").trim(),
-                roleName: String(m.role_name || "").trim(),
-                managementKind: "agent",
-                harness: "",
-              });
+            if (discoveredAgents.has(mId)) continue;
+
+            // Verify management_kind via get_workspace_member so connected_agent filtering is never bypassed.
+            let detail = null;
+            try {
+              const memberRes = await callAndoMcp(creds, "get_workspace_member", { membership_id: mId });
+              detail = memberRes?.data || memberRes;
+            } catch {
+              detail = null;
             }
+            const managementKind = String(detail?.management_kind || "").toLowerCase();
+            if (!INCLUDE_CONNECTED && managementKind !== "managed_agent") continue;
+
+            discoveredAgents.set(mId, {
+              kind: "agent",
+              membershipId: mId,
+              displayName: String(detail?.display_name || m.display_name || m.handle || mId).trim(),
+              handle: String(detail?.handle || m.handle || "").trim(),
+              roleName: String(detail?.role_name || m.role_name || "").trim(),
+              managementKind: managementKind || "agent",
+              harness: String(detail?.harness || "").trim(),
+            });
           }
         } catch {
           // Ignore unreadable conversation members.
@@ -830,7 +1016,7 @@ async function discoverAndoTargets(creds) {
 
   // 3. Final fallback: if workspace truly has no other agents yet, expose joined writable channels.
   const rawTargets = [...discoveredAgents.values()];
-  if (rawTargets.length === 0) {
+  if (primarySucceeded && rawTargets.length === 0) {
     try {
       const convRes = await callAndoMcp(creds, "list_conversations", { joined: true, limit: 50 });
       const conversations = Array.isArray(convRes?.items) ? convRes.items : [];
@@ -881,33 +1067,35 @@ async function discoverAndoTargets(creds) {
     targets.push({ ...item, slug });
   }
 
-  // Also seed DM conversation cache from existing joined DMs if available.
-  try {
-    const dmRes = await callAndoMcp(creds, "list_conversations", { kind: "direct_message", joined: true, limit: 100 });
-    const dms = Array.isArray(dmRes?.items) ? dmRes.items : [];
-    for (const dm of dms) {
-      const convId = String(dm?.conversation_id || "").trim();
-      if (!convId) continue;
-      // Match by display name when unambiguous; confirmed definitively on first send_direct_message.
-      const dmName = String(dm?.name || dm?.canonical_name || "").trim();
-      const matchingAgents = targets.filter((t) => t.kind === "agent" && t.displayName === dmName);
-      if (matchingAgents.length === 1 && !agentDmCache.has(matchingAgents[0].membershipId)) {
-        agentDmCache.set(matchingAgents[0].membershipId, convId);
+  // Seed DM conversation cache only when DM route mode is explicitly enabled.
+  if (ROUTE_MODE === "dm") {
+    try {
+      const dmRes = await callAndoMcp(creds, "list_conversations", { kind: "direct_message", joined: true, limit: 100 });
+      const dms = Array.isArray(dmRes?.items) ? dmRes.items : [];
+      for (const dm of dms) {
+        const convId = String(dm?.conversation_id || "").trim();
+        if (!convId) continue;
+        const dmName = String(dm?.name || dm?.canonical_name || "").trim();
+        const matchingAgents = targets.filter((t) => t.kind === "agent" && t.displayName === dmName);
+        if (matchingAgents.length === 1 && !agentDmCache.has(matchingAgents[0].membershipId)) {
+          agentDmCache.set(matchingAgents[0].membershipId, convId);
+        }
       }
+    } catch {
+      // Non-fatal; DM cache is populated automatically on first send_direct_message.
     }
-  } catch {
-    // Non-fatal; DM cache is populated automatically on first send_direct_message.
   }
 
   return targets;
 }
 
-function defaultDoing(target) {
+function defaultDoing(target, routingChannel = null) {
   if (target.kind === "channel") {
     return `Ando channel (${target.displayName})`;
   }
   const roleSuffix = target.roleName ? ` · ${target.roleName}` : "";
-  return `Ando agent (${target.displayName}${roleSuffix})`;
+  const chanSuffix = routingChannel?.name ? ` · #${routingChannel.name}` : "";
+  return `Ando agent (${target.displayName}${roleSuffix})${chanSuffix}`;
 }
 
 async function isSessionOnline(networkBin, slug) {
@@ -996,22 +1184,36 @@ async function fetchFullAndoMessage(creds, messageId) {
 function matchesPendingTurn(turn, { conversationId, messageId, authorId, threadRootId, createdAtMs }) {
   if (turn.settled) return false;
   if (!authorId || authorId === turn.selfMembershipId) return false;
-  if (messageId && messageId === turn.sentMessageId) return false;
-  if (messageId && turn.seenBeforeSend.has(messageId)) return false;
+  if (messageId && (messageId === turn.sentMessageId || messageId.startsWith("channel-automation-draft:"))) {
+    return false;
+  }
+  if (messageId && (turn.seenBeforeSend.has(messageId) || deliveredAndoMessageIds.has(messageId))) {
+    return false;
+  }
 
   if (turn.conversationId) {
-    if (conversationId && conversationId !== turn.conversationId) return false;
+    if (!conversationId || conversationId !== turn.conversationId) return false;
   }
   if (turn.targetMembershipId && authorId !== turn.targetMembershipId) {
     return false;
   }
-  // If we sent into a specific thread in a shared channel, match replies in that thread.
+
+  // Strict thread filtering in shared channels so concurrent threads / other chats never cross-talk.
   if (turn.requireThreadRootId) {
-    if (threadRootId && threadRootId !== turn.requireThreadRootId) return false;
+    if (!threadRootId || threadRootId !== turn.requireThreadRootId) return false;
+  } else if (turn.isSharedChannel) {
+    if (threadRootId) {
+      if (!turn.sentMessageId || threadRootId !== turn.sentMessageId) return false;
+    } else if (!turn.sentMessageId) {
+      // Do not match a top-level shared-channel message before our send call has even completed.
+      return false;
+    }
   }
-  // Compare against server-side timestamp once known (immune to local/server clock skew).
-  const refMs = turn.sentCreatedAtMs || turn.startedAtMs;
-  if (createdAtMs > 0 && refMs > 0 && createdAtMs < refMs - 5_000) {
+
+  // Compare against server-side timestamp once known (no client/server clock skew).
+  if (turn.sentCreatedAtMs > 0) {
+    if (createdAtMs > 0 && createdAtMs < turn.sentCreatedAtMs - 1_000) return false;
+  } else if (createdAtMs > 0 && turn.startedAtMs > 0 && createdAtMs < turn.startedAtMs - 5_000) {
     return false;
   }
   return true;
@@ -1048,18 +1250,36 @@ async function tryDeliverCandidateToTurn(creds, turn, candidate) {
     }
   }
 
+  // Re-verify author/thread/conversation on the full fetched message in case metadata differed.
+  const fullAuthorId = extractMessageAuthorId(fullMsg) || authorId;
+  const fullConvId = String(fullMsg?.conversation_id || conversationId || "").trim();
+  const fullThreadRootId = String(fullMsg?.thread_root_id || fullMsg?.thread_root_message_id || threadRootId || "").trim();
+  const fullCreatedAtMs = parseTimestampMs(fullMsg?.created_at) || createdAtMs;
+  if (
+    !matchesPendingTurn(turn, {
+      conversationId: fullConvId,
+      messageId,
+      authorId: fullAuthorId,
+      threadRootId: fullThreadRootId,
+      createdAtMs: fullCreatedAtMs,
+    })
+  ) {
+    return false;
+  }
+
   if (!text) {
     // Draft / empty placeholder message: wait for `message.updated` or a subsequent message.
     return false;
   }
 
   if (turn.settled) return false;
+  rememberDeliveredMessage(messageId);
   turn.resolve({
     ok: true,
     via: candidate._via || "unknown",
     replyMessageId: messageId,
-    conversationId: conversationId || turn.conversationId,
-    threadRootId: threadRootId || turn.threadRootId || turn.sentMessageId,
+    conversationId: fullConvId || turn.conversationId,
+    threadRootId: fullThreadRootId || turn.threadRootId || turn.sentMessageId,
     authorName: String(fullMsg?.author_name || candidate.author_name || turn.targetDisplayName || "").trim(),
     reply: text,
   });
@@ -1339,30 +1559,81 @@ function startRealtimeLoop(creds) {
   });
 }
 
-async function askAndoTarget(creds, target, msg) {
+async function askAndoTarget(creds, target, msg, routingChannel = null) {
   const startedAt = Date.now();
   const cleanPrompt = truncateAndoMessage(msg.body || "");
   const slug = target.slug;
+  const useSharedChannel = target.kind === "agent" && Boolean(routingChannel?.conversationId);
+  const isSharedChannel = target.kind === "channel" || useSharedChannel;
 
-  // Check if incoming Reason message replies to an earlier mapped Ando thread.
-  const mappedThread = msg.replyTo ? threadMap.get(msg.replyTo) || null : null;
+  // Check if incoming Reason message continues an earlier mapped Ando thread:
+  // 1) Explicit `--reply-to` mapping in threadMap;
+  // 2) Same Reason peer session -> same Ando agent thread in peerThreadMap (keeps multi-turn neat in #bot群聊).
+  const expectedConvId =
+    target.kind === "channel"
+      ? target.conversationId
+      : useSharedChannel
+        ? routingChannel.conversationId
+        : "";
+  let mappedThread = msg.replyTo ? threadMap.get(msg.replyTo) || null : null;
+  if (mappedThread) {
+    if (expectedConvId && mappedThread.conversationId !== expectedConvId) {
+      mappedThread = null;
+    } else if (
+      target.kind === "agent" &&
+      mappedThread.targetMembershipId &&
+      mappedThread.targetMembershipId !== target.membershipId
+    ) {
+      mappedThread = null;
+    }
+  }
+  if (!mappedThread && useSharedChannel && msg.from) {
+    const peerThread = getPeerThreadMapping(slug, msg.from, routingChannel.conversationId);
+    if (peerThread) {
+      mappedThread = peerThread;
+    }
+  }
 
-  // Snapshot recent message IDs in the known conversation BEFORE sending so we never pick an older message.
+  // Snapshot recent message IDs in the known conversation (and thread, if reusing) BEFORE sending
+  // so we never pick an older message from the channel or from an earlier turn in the same thread.
   const seenBeforeSend = new Set();
   const knownConvId =
     target.kind === "channel"
       ? target.conversationId
-      : mappedThread?.conversationId || agentDmCache.get(target.membershipId) || "";
+      : useSharedChannel
+        ? routingChannel.conversationId
+        : mappedThread?.conversationId || agentDmCache.get(target.membershipId) || "";
+  const plannedThreadRoot =
+    (isSharedChannel || DM_THREADS) && mappedThread?.threadRootId ? mappedThread.threadRootId : "";
 
   if (knownConvId) {
     try {
-      const pre = await callAndoMcp(creds, "list_conversation_messages", { conversation_id: knownConvId, limit: 10 });
+      const pre = await callAndoMcp(creds, "list_conversation_messages", { conversation_id: knownConvId, limit: 15 });
       const items = Array.isArray(pre?.items) ? pre.items : [];
       for (const item of items) {
         if (item?.id) seenBeforeSend.add(String(item.id));
       }
     } catch {
       // Non-fatal; timestamp + sentMessageId filtering still protects us.
+    }
+  }
+  if (plannedThreadRoot) {
+    try {
+      const preThread = await callAndoMcp(creds, "get_thread_replies", {
+        message_id: plannedThreadRoot,
+        latest: true,
+        limit: 25,
+      });
+      const replies = Array.isArray(preThread?.replies)
+        ? preThread.replies
+        : Array.isArray(preThread?.items)
+          ? preThread.items
+          : [];
+      for (const rep of replies) {
+        if (rep?.id) seenBeforeSend.add(String(rep.id));
+      }
+    } catch {
+      // Non-fatal.
     }
   }
 
@@ -1378,9 +1649,10 @@ async function askAndoTarget(creds, target, msg) {
     targetMembershipId: target.kind === "agent" ? target.membershipId : "",
     targetDisplayName: target.displayName,
     conversationId: knownConvId,
+    isSharedChannel,
     sentMessageId: "",
     threadRootId: "",
-    requireThreadRootId: "",
+    requireThreadRootId: plannedThreadRoot,
     startedAtMs: startedAt,
     sentCreatedAtMs: 0,
     seenBeforeSend,
@@ -1398,7 +1670,51 @@ async function askAndoTarget(creds, target, msg) {
   let effectiveThreadRoot = "";
   try {
     const idempotencyKey = crypto.randomUUID();
-    if (target.kind === "channel") {
+    if (useSharedChannel) {
+      const channelPrompt = formatChannelMentionPrompt(target, msg.body || "");
+      const postTopLevel = async (key) => {
+        try {
+          return await callAndoMcp(creds, "send_message", {
+            conversation_id: routingChannel.conversationId,
+            markdown_content: channelPrompt,
+            idempotency_key: key,
+          });
+        } catch (err) {
+          if (/member|join|permission|forbidden|can_post/i.test(String(err?.message || ""))) {
+            await callAndoMcp(creds, "join_conversation", { conversation_id: routingChannel.conversationId });
+            return await callAndoMcp(creds, "send_message", {
+              conversation_id: routingChannel.conversationId,
+              markdown_content: channelPrompt,
+              idempotency_key: crypto.randomUUID(),
+            });
+          }
+          throw err;
+        }
+      };
+
+      if (plannedThreadRoot) {
+        effectiveThreadRoot = plannedThreadRoot;
+        turn.requireThreadRootId = effectiveThreadRoot;
+        try {
+          sendRes = await callAndoMcp(creds, "reply_to_message", {
+            message_id: effectiveThreadRoot,
+            markdown_content: channelPrompt,
+            idempotency_key: idempotencyKey,
+          });
+        } catch (replyErr) {
+          log(
+            "WARN",
+            `[${slug}] reply_to_message(root=${effectiveThreadRoot}) failed (${oneLine(replyErr.message, 160)}); starting fresh thread in #${routingChannel.name}`
+          );
+          clearPeerThreadMapping(slug, msg.from);
+          effectiveThreadRoot = "";
+          turn.requireThreadRootId = "";
+          sendRes = await postTopLevel(crypto.randomUUID());
+        }
+      } else {
+        sendRes = await postTopLevel(idempotencyKey);
+      }
+    } else if (target.kind === "channel") {
       if (mappedThread && mappedThread.conversationId === target.conversationId && mappedThread.threadRootId) {
         effectiveThreadRoot = mappedThread.threadRootId;
         turn.requireThreadRootId = effectiveThreadRoot;
@@ -1416,6 +1732,7 @@ async function askAndoTarget(creds, target, msg) {
       }
     } else if (DM_THREADS && mappedThread && mappedThread.threadRootId) {
       effectiveThreadRoot = mappedThread.threadRootId;
+      turn.requireThreadRootId = effectiveThreadRoot;
       sendRes = await callAndoMcp(creds, "reply_to_message", {
         message_id: effectiveThreadRoot,
         markdown_content: cleanPrompt,
@@ -1440,27 +1757,35 @@ async function askAndoTarget(creds, target, msg) {
 
   const sentConvId = String(sendRes?.conversation_id || knownConvId || "").trim();
   const sentMsgId = String(sendRes?.message_id || sendRes?.id || "").trim();
-  const sentCreatedAtMs = parseTimestampMs(sendRes?.created_at) || startedAt;
+  const sentCreatedAtMs = parseTimestampMs(sendRes?.created_at);
+  const activeThreadRoot = effectiveThreadRoot || sentMsgId;
 
   turn.conversationId = sentConvId;
   turn.sentMessageId = sentMsgId;
   turn.sentCreatedAtMs = sentCreatedAtMs;
-  turn.threadRootId = effectiveThreadRoot || sentMsgId;
+  turn.threadRootId = activeThreadRoot;
 
-  if (target.kind === "agent" && sentConvId) {
+  if (target.kind === "agent" && !useSharedChannel && sentConvId) {
     agentDmCache.set(target.membershipId, sentConvId);
   }
   if (msg.id && sentConvId && sentMsgId) {
     rememberThreadMapping(msg.id, {
       conversationId: sentConvId,
       andoMessageId: sentMsgId,
-      threadRootId: effectiveThreadRoot || sentMsgId,
+      threadRootId: activeThreadRoot,
+      targetMembershipId: target.kind === "agent" ? target.membershipId : "",
+    });
+  }
+  if (useSharedChannel && msg.from && sentConvId && activeThreadRoot) {
+    rememberPeerThreadMapping(slug, msg.from, {
+      conversationId: sentConvId,
+      threadRootId: activeThreadRoot,
     });
   }
 
   log(
     "INFO",
-    `[${slug}] sent to Ando "${target.displayName}" conv=${sentConvId || "unknown"} msg=${sentMsgId || "none"} ws=${wsConnected}`
+    `[${slug}] sent to Ando "${target.displayName}"${useSharedChannel ? ` in #${routingChannel.name}` : ""} conv=${sentConvId || "unknown"} msg=${sentMsgId || "none"} thread=${activeThreadRoot || "none"} ws=${wsConnected}`
   );
 
   // Active-turn-only fallback poller (0 polling when idle!) + timeout guard.
@@ -1480,22 +1805,7 @@ async function askAndoTarget(creds, target, msg) {
     await sleep(wsConnected ? Math.min(ACTIVE_POLL_MS, 2_000) : 1_200);
     while (!turn.settled && !shuttingDown && Date.now() < deadline) {
       try {
-        if (turn.conversationId) {
-          const listRes = await callAndoMcp(creds, "list_conversation_messages", {
-            conversation_id: turn.conversationId,
-            limit: 15,
-          });
-          const items = Array.isArray(listRes?.items) ? listRes.items : [];
-          // Walk newest-first so we pick the latest reply from the target.
-          for (let i = items.length - 1; i >= 0; i -= 1) {
-            if (turn.settled) break;
-            const item = items[i];
-            const delivered = await tryDeliverCandidateToTurn(creds, turn, { ...item, _via: "mcp-poll" });
-            if (delivered) break;
-          }
-        }
-
-        // Also check thread replies in case the Ando agent replied in a thread under our message.
+        // Check thread replies first (Ando agents in channels reply in-thread under our message).
         const threadCheckId = turn.requireThreadRootId || turn.sentMessageId;
         if (!turn.settled && threadCheckId) {
           const thRes = await callAndoMcp(creds, "get_thread_replies", {
@@ -1520,6 +1830,22 @@ async function askAndoTarget(creds, target, msg) {
             if (delivered) break;
           }
         }
+
+        // Check top-level conversation messages when not restricted to an existing thread.
+        if (!turn.settled && !turn.requireThreadRootId && turn.conversationId) {
+          const listRes = await callAndoMcp(creds, "list_conversation_messages", {
+            conversation_id: turn.conversationId,
+            limit: 15,
+          });
+          const items = Array.isArray(listRes?.items) ? listRes.items : [];
+          // Walk newest-first so we pick the latest reply from the target.
+          for (let i = items.length - 1; i >= 0; i -= 1) {
+            if (turn.settled) break;
+            const item = items[i];
+            const delivered = await tryDeliverCandidateToTurn(creds, turn, { ...item, _via: "mcp-poll" });
+            if (delivered) break;
+          }
+        }
       } catch (err) {
         log("WARN", `[${slug}] active-turn poll error: ${oneLine(err.message)}`);
       }
@@ -1536,12 +1862,12 @@ async function askAndoTarget(creds, target, msg) {
     ...result,
     elapsedMs: result.elapsedMs ?? Date.now() - startedAt,
     conversationId: result.conversationId || sentConvId,
-    threadRootId: result.threadRootId || effectiveThreadRoot || sentMsgId,
+    threadRootId: result.threadRootId || activeThreadRoot,
   };
 }
 
 async function handleIncomingReasonMessage(ctx, target, msg) {
-  const { creds, networkBin } = ctx;
+  const { creds, networkBin, routingChannel } = ctx;
   const slug = target.slug;
 
   if (!msg.from) {
@@ -1556,7 +1882,8 @@ async function handleIncomingReasonMessage(ctx, target, msg) {
   const bodyBytes = Buffer.byteLength(msg.body || "", "utf8");
   log("INFO", `[${slug}] received Reason message id=${msg.id || "none"} from=${msg.from} bytes=${bodyBytes}`);
 
-  await setDoing(networkBin, slug, `Forwarding message from ${msg.from} to ${target.displayName}`);
+  const viaLabel = routingChannel?.name ? ` in #${routingChannel.name}` : "";
+  await setDoing(networkBin, slug, `Forwarding message from ${msg.from} to ${target.displayName}${viaLabel}`);
 
   let askResult;
   if (!msg.body) {
@@ -1568,7 +1895,7 @@ async function handleIncomingReasonMessage(ctx, target, msg) {
     };
   } else {
     try {
-      askResult = await askAndoTarget(creds, target, msg);
+      askResult = await askAndoTarget(creds, target, msg, routingChannel);
     } catch (err) {
       askResult = {
         ok: false,
@@ -1592,6 +1919,13 @@ async function handleIncomingReasonMessage(ctx, target, msg) {
         conversationId: askResult.conversationId,
         andoMessageId: askResult.replyMessageId || askResult.threadRootId,
         threadRootId: askResult.threadRootId,
+        targetMembershipId: target.kind === "agent" ? target.membershipId : "",
+      });
+    }
+    if (routingChannel?.conversationId && msg.from && askResult.conversationId && askResult.threadRootId) {
+      rememberPeerThreadMapping(slug, msg.from, {
+        conversationId: askResult.conversationId,
+        threadRootId: askResult.threadRootId,
       });
     }
     const replyBytes = Buffer.byteLength(askResult.reply || "", "utf8");
@@ -1602,12 +1936,12 @@ async function handleIncomingReasonMessage(ctx, target, msg) {
   } catch (err) {
     log("ERROR", `[${slug}] failed to send reply to=${msg.from} reply_to=${msg.id || "none"}: ${oneLine(err.message)}`);
   } finally {
-    await setDoing(networkBin, slug, defaultDoing(target));
+    await setDoing(networkBin, slug, defaultDoing(target, routingChannel));
   }
 }
 
 function startTargetWorker(ctx, target) {
-  const { networkBin } = ctx;
+  const { networkBin, routingChannel } = ctx;
   const slug = target.slug;
   if (workers.has(slug)) return;
 
@@ -1640,9 +1974,10 @@ function startTargetWorker(ctx, target) {
                   if (shuttingDown || state.stopped || child.exitCode !== null) return;
                   const online = await isSessionOnline(networkBin, slug);
                   if (online && !shuttingDown && !state.stopped) {
-                    await setDoing(networkBin, slug, defaultDoing(target));
+                    const doing = defaultDoing(target, routingChannel);
+                    await setDoing(networkBin, slug, doing);
                     state.doingApplied = true;
-                    log("INFO", `[${slug}] online and listening (doing="${defaultDoing(target)}")`);
+                    log("INFO", `[${slug}] online and listening (doing="${doing}")`);
                   }
                 }, 600);
                 doingTimer.unref();
@@ -1668,7 +2003,7 @@ function startTargetWorker(ctx, target) {
         const messages = parseListenMessages(res.stdout);
         if (messages.length === 0) {
           if (!state.doingApplied) {
-            await setDoing(networkBin, slug, defaultDoing(target));
+            await setDoing(networkBin, slug, defaultDoing(target, routingChannel));
             state.doingApplied = true;
           }
           continue;
@@ -1697,8 +2032,8 @@ function startTargetWorker(ctx, target) {
   });
 }
 
-async function discoverAndStartWorkers(ctx) {
-  const targets = await discoverAndoTargets(ctx.creds);
+async function discoverAndStartWorkers(ctx, options = {}) {
+  const targets = await discoverAndoTargets(ctx.creds, options);
   if (targets.length === 0) {
     log("WARN", "No Ando agents or writable channels discovered yet.");
     return 0;
@@ -1765,11 +2100,11 @@ async function main() {
 
   const creds = loadAndoCredentials();
   const networkBin = resolveNetworkBin();
-  const ctx = { creds, networkBin };
+  const ctx = { creds, networkBin, routingChannel: null };
 
   log(
     "INFO",
-    `Starting ando-reason-bridge (credFile="${creds.path}", selfId=${creds.agentMembershipId}, workspace="${creds.workspaceName || creds.workspaceId}", networkBin="${networkBin}", listenWait=${LISTEN_WAIT_SECS}s, replyTimeout=${REPLY_TIMEOUT_MS}ms, pollMs=${ACTIVE_POLL_MS}ms, realtime=${ENABLE_REALTIME}, inbound=${ENABLE_INBOUND}, refresh=${REFRESH_SECS}s)`
+    `Starting ando-reason-bridge (credFile="${creds.path}", selfId=${creds.agentMembershipId}, workspace="${creds.workspaceName || creds.workspaceId}", networkBin="${networkBin}", routeMode=${ROUTE_MODE}, includeConnected=${INCLUDE_CONNECTED}, listenWait=${LISTEN_WAIT_SECS}s, replyTimeout=${REPLY_TIMEOUT_MS}ms, pollMs=${ACTIVE_POLL_MS}ms, realtime=${ENABLE_REALTIME}, inbound=${ENABLE_INBOUND}, refresh=${REFRESH_SECS}s)`
   );
 
   // Verify Ando identity with retry backoff on transient startup network errors.
@@ -1789,6 +2124,19 @@ async function main() {
     }
   }
 
+  // Ensure shared routing channel membership (default `#bot群聊`) BEFORE Realtime WS and workers start.
+  let chanRetryMs = 2_000;
+  while (!shuttingDown && ROUTE_MODE !== "dm") {
+    try {
+      ctx.routingChannel = await ensureRoutingChannel(creds);
+      break;
+    } catch (err) {
+      log("ERROR", `Routing channel setup failed: ${oneLine(err.message)}; retrying in ${chanRetryMs}ms`);
+      await sleep(chanRetryMs);
+      chanRetryMs = Math.min(30_000, chanRetryMs * 2);
+    }
+  }
+
   // Start shared Realtime WebSocket loop for low-latency reply delivery.
   if (!shuttingDown) {
     startRealtimeLoop(creds);
@@ -1798,7 +2146,7 @@ async function main() {
   let retryMs = 2_000;
   while (!shuttingDown) {
     try {
-      const count = await discoverAndStartWorkers(ctx);
+      const count = await discoverAndStartWorkers(ctx, { allowFallback: true });
       if (count > 0) {
         log("INFO", `Discovery succeeded: managing ${workers.size} Ando worker(s) [${[...workers.keys()].join(", ")}]`);
         break;
@@ -1815,7 +2163,7 @@ async function main() {
     const interval = setInterval(async () => {
       if (shuttingDown) return;
       try {
-        await discoverAndStartWorkers(ctx);
+        await discoverAndStartWorkers(ctx, { allowFallback: workers.size === 0 });
       } catch (err) {
         log("WARN", `Periodic discovery refresh failed: ${oneLine(err.message)}`);
       }
