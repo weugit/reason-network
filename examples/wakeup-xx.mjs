@@ -7,18 +7,21 @@
  *
  * Zero-mapping email suffix rule:
  *   After stripping `<person>/` prefix and `@machine` suffix, if the node name matches
- *   `^(gemini|gpt)-([a-zA-Z0-9._+-]+)$`, automatically derives `<suffix>@gmail.com`
- *   (e.g. `hanyi/gemini-hanyisoft` -> `hanyisoft@gmail.com`, `hanyi/gpt-wesoft` -> `wesoft@gmail.com`)
+ *   `^(gemini|gpt)-([a-zA-Z0-9._+-]+)$`, strips any trailing `-\d+` collision suffix
+ *   (e.g. `hanyi/gemini-hanyisoft-2` -> `hanyisoft@gmail.com`, `hanyi/gpt-wesoft-3` -> `wesoft@gmail.com`)
  *   and includes `email=<derivedEmail>` in the `[RN-WAKE-RELAY]` instruction.
  *
  * Automatically chooses between two relay modes:
  *   1. Webhook mode (when RN_WAKEUP_XX_WEBHOOK_URL is set via env or ~/.reason/acp/.env):
  *      POSTs minimal relay metadata JSON to the configured webhook via built-in `fetch`.
  *   2. Zero-config Reason Network CLI mode (default):
- *      Calls `reason-network send <target_xx> "<relay instruction>"` (default target: `hanyi/grokbot-xx`).
+ *      Dynamically discovers an online `grokbot-xx*` node via `reason-network who --json`
+ *      (falling back to `hanyi/grokbot-xx`) when `RN_WAKEUP_XX_TARGET` is unset or set to
+ *      the default `hanyi/grokbot-xx`, then calls `reason-network send <target_xx> "<relay instruction>"`.
  *
  * Loop protection:
- *   If `<to>` resolves to `<target_xx>` itself (e.g. `hanyi/grokbot-xx` or `hanyi/grokbot-xx@machine`),
+ *   If `<to>` matches `^grokbot-xx(-\d+)?$` or resolves to `<target_xx>` itself
+ *   (e.g. `hanyi/grokbot-xx`, `hanyi/grokbot-xx-2`, `hanyi/grokbot-xx@machine`),
  *   exits silently with code 0 to prevent self-trigger loops.
  *
  * Config variables (env takes precedence over ~/.reason/acp/.env; secrets are never logged):
@@ -35,7 +38,9 @@ import { execFile } from "node:child_process";
 
 const DEFAULT_XX_TARGET = "hanyi/grokbot-xx";
 const TIMEOUT_MS = 15_000;
+const WHO_TIMEOUT_MS = 5_000;
 const SUFFIX_EMAIL_RE = /^(gemini|gpt)-([a-zA-Z0-9._+-]+)$/i;
+const GROKBOT_XX_RE = /^grokbot-xx(?:-\d+)?$/i;
 
 function parseDotEnv(filePath) {
   const vars = {};
@@ -76,10 +81,13 @@ function loadConfig() {
     return "";
   };
 
+  const configuredTargetXx = pick("RN_WAKEUP_XX_TARGET");
+
   return {
     webhookUrl: pick("RN_WAKEUP_XX_WEBHOOK_URL"),
     webhookToken: pick("RN_WAKEUP_XX_WEBHOOK_TOKEN"),
-    targetXx: pick("RN_WAKEUP_XX_TARGET") || DEFAULT_XX_TARGET,
+    configuredTargetXx,
+    targetXx: configuredTargetXx || DEFAULT_XX_TARGET,
     reasonBinOverride: pick("RN_WAKEUP_BIN"),
   };
 }
@@ -135,11 +143,88 @@ function isSamePeer(target, xxTarget) {
   return (!a.includes("/") || !b.includes("/")) && aName === bName;
 }
 
+function isGrokbotXxPeer(addr) {
+  return GROKBOT_XX_RE.test(extractNodeName(addr));
+}
+
+function shouldAutoDiscoverTarget(configuredTarget) {
+  if (!configuredTarget) return true;
+  const clean = stripMachine(sanitize(configuredTarget)).toLowerCase();
+  return clean === DEFAULT_XX_TARGET.toLowerCase() || clean === "grokbot-xx";
+}
+
+function queryOnlineSessions(bin) {
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      ["who", "--json"],
+      { windowsHide: true, timeout: WHO_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve(null);
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout));
+        } catch {
+          resolve(null);
+        }
+      }
+    );
+  });
+}
+
+function selectBestGrokbotXx(whoData) {
+  if (!whoData || !Array.isArray(whoData.sessions)) return "";
+  const localMachine = sanitize(whoData.machine || "").toLowerCase();
+  const candidates = [];
+
+  for (const session of whoData.sessions) {
+    if (!session || typeof session !== "object") continue;
+    const status = sanitize(session.status || "").toLowerCase();
+    if (status === "offline") continue;
+
+    const address = sanitize(session.address || "");
+    const rawName = address || sanitize(session.name || "");
+    if (!rawName || !GROKBOT_XX_RE.test(extractNodeName(rawName))) continue;
+
+    const resolvedAddress =
+      address ||
+      (session.person && session.name ? `${sanitize(session.person)}/${sanitize(session.name)}` : rawName);
+    if (!resolvedAddress) continue;
+
+    const activeRank = status === "idle" || status === "live" ? 1 : 0;
+    const localRank =
+      localMachine && sanitize(session.machine || "").toLowerCase() === localMachine ? 1 : 0;
+    const since = Number(session.since) || 0;
+
+    candidates.push({ address: resolvedAddress, activeRank, localRank, since });
+  }
+
+  if (candidates.length === 0) return "";
+  candidates.sort((a, b) => {
+    if (b.activeRank !== a.activeRank) return b.activeRank - a.activeRank;
+    if (b.localRank !== a.localRank) return b.localRank - a.localRank;
+    return b.since - a.since;
+  });
+  return candidates[0].address;
+}
+
+async function resolveRelayTarget({ bin, configuredTarget, fallbackTarget }) {
+  if (!shouldAutoDiscoverTarget(configuredTarget)) {
+    return fallbackTarget;
+  }
+  const whoData = await queryOnlineSessions(bin);
+  return selectBestGrokbotXx(whoData) || fallbackTarget;
+}
+
 function deriveGmailAddress(target) {
   const nodeName = extractNodeName(target);
   const match = SUFFIX_EMAIL_RE.exec(nodeName);
   if (!match) return "";
-  return `${match[2].toLowerCase()}@gmail.com`;
+  const localPart = match[2].replace(/-\d+$/, "");
+  if (!localPart) return "";
+  return `${localPart.toLowerCase()}@gmail.com`;
 }
 
 function buildRelayInstruction({ to, email, messageId, shortId, timestamp }) {
@@ -201,8 +286,8 @@ async function main() {
 
   const config = loadConfig();
 
-  // Loop protection: never trigger `grokbot-xx` when the message itself targets `grokbot-xx`.
-  if (isSamePeer(to, config.targetXx)) {
+  // Loop protection: never trigger `grokbot-xx*` when the message itself targets `grokbot-xx*` or the relay target.
+  if (isGrokbotXxPeer(to) || isSamePeer(to, config.targetXx)) {
     return;
   }
 
@@ -252,16 +337,26 @@ async function main() {
   }
 
   const bin = resolveReasonBin(config.reasonBinOverride);
+  const relayTarget = await resolveRelayTarget({
+    bin,
+    configuredTarget: config.configuredTargetXx,
+    fallbackTarget: config.targetXx,
+  });
+
+  if (isSamePeer(to, relayTarget)) {
+    return;
+  }
+
   if (dryRun) {
     process.stdout.write(
       `${JSON.stringify({
         dryRun: true,
         mode: "reason-network-send",
         bin,
-        args: ["send", config.targetXx, instruction],
+        args: ["send", relayTarget, instruction],
         target: to,
         email: email || null,
-        relayTarget: config.targetXx,
+        relayTarget,
         instruction,
       })}\n`
     );
@@ -270,7 +365,7 @@ async function main() {
 
   await triggerReasonSend({
     bin,
-    targetXx: config.targetXx,
+    targetXx: relayTarget,
     instruction,
   });
 }
