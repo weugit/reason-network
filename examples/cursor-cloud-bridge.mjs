@@ -57,6 +57,7 @@
  *   RN_CURSOR_LOG_FILE               Log file path (default: ~/.reason/acp/cursor-cloud-bridge.log)
  *   RN_CURSOR_PID_FILE               PID lock file path (default: ~/.reason/acp/cursor-cloud-bridge.pid)
  *   RN_CURSOR_STATE_FILE             Session state file path (default: ~/.reason/acp/cursor-cloud-sessions.json)
+ *   RN_CURSOR_MODELS_CACHE           Models cache file path (default: ~/.reason/acp/cursor-cloud-models.json)
  */
 
 import fs from "node:fs";
@@ -73,6 +74,7 @@ const DPAPI_TIMEOUT_MS = 15_000;
 const DEFAULT_LOG_FILE = path.join(ACP_DIR, "cursor-cloud-bridge.log");
 const DEFAULT_PID_FILE = path.join(ACP_DIR, "cursor-cloud-bridge.pid");
 const DEFAULT_STATE_FILE = path.join(ACP_DIR, "cursor-cloud-sessions.json");
+const DEFAULT_MODELS_CACHE_FILE = path.join(ACP_DIR, "cursor-cloud-models.json");
 
 const DEFAULT_BASE_URL = "https://api.cursor.com";
 const CURSOR_DASHBOARD_URL = "https://cursor.com/dashboard?tab=cloud-agents";
@@ -108,6 +110,7 @@ const MAX_SESSIONS = 500;
 const LOG_FILE = (process.env.RN_CURSOR_LOG_FILE || "").trim() || DEFAULT_LOG_FILE;
 const PID_FILE = (process.env.RN_CURSOR_PID_FILE || "").trim() || DEFAULT_PID_FILE;
 const STATE_FILE = (process.env.RN_CURSOR_STATE_FILE || "").trim() || DEFAULT_STATE_FILE;
+const MODELS_CACHE_FILE = (process.env.RN_CURSOR_MODELS_CACHE || "").trim() || DEFAULT_MODELS_CACHE_FILE;
 
 const AGENT_ENV_EXACT = new Set([
   "REASON_NETWORK_AGENT",
@@ -815,6 +818,9 @@ async function ensureCursorApiKey({
   setupPromptFn = null,
   loadKeyFn = loadCursorApiKey,
   setupTimeoutMs = KEY_SETUP_TIMEOUT_MS,
+  refreshModelsOnSave = false,
+  fetchModelsFn = fetchAvailableModels,
+  modelsCacheFile = MODELS_CACHE_FILE,
 } = {}) {
   const existing = await loadKeyFn({ bypassCache: true });
   if (existing && existing.apiKey) {
@@ -846,6 +852,14 @@ async function ensureCursorApiKey({
           const reloaded = await loadKeyFn({ bypassCache: true });
           if (reloaded && reloaded.apiKey) {
             log("INFO", `[${NODE_NAME}] Cursor API key saved and hot-reloaded (${reloaded.source}); continuing request.`);
+            if (refreshModelsOnSave) {
+              await refreshModelsCache({
+                apiKey: reloaded.apiKey,
+                fetchModelsFn,
+                cacheFile: modelsCacheFile,
+                reason: "key-setup",
+              });
+            }
             return {
               ok: true,
               keyInfo: reloaded,
@@ -1234,6 +1248,20 @@ function normalizeIncomingPrompt(rawBody) {
     };
   }
 
+  // Preserve a leading `model: <id>` directive if a bridge/caller prepended it before the T3 wrapper.
+  let outerModelLine = "";
+  const leadingModelMatch = original.match(/^\s*(model\s*[:：=]\s*(?:"[^"]+"|'[^']+'|[^\s,;]+))\s*\r?\n(?=<)/i);
+  if (leadingModelMatch) {
+    outerModelLine = leadingModelMatch[1].trim();
+  }
+  const applyOuterModel = (msg) => {
+    if (!outerModelLine) return msg;
+    const trimmedMsg = String(msg || "").trim();
+    if (!trimmedMsg || trimmedMsg.startsWith("/")) return msg;
+    if (/^\s*model\s*[:：=]/im.test(trimmedMsg)) return msg;
+    return `${outerModelLine}\n${trimmedMsg}`;
+  };
+
   const looksLikeHandoff = /^(?:Context handoff\b|Provider context handoff\.|Recovered context\b)/i.test(inner);
   if (looksLikeHandoff) {
     const markerRe = /\r?\nUser message:\r?\n/gi;
@@ -1242,7 +1270,7 @@ function normalizeIncomingPrompt(rawBody) {
       const lastMarker = markers[markers.length - 1];
       const splitIdx = lastMarker.index ?? 0;
       const handoffPart = inner.slice(0, splitIdx).trim();
-      const userMsg = inner.slice(splitIdx + lastMarker[0].length).trim();
+      const userMsg = applyOuterModel(inner.slice(splitIdx + lastMarker[0].length).trim());
       if (userMsg) {
         const condensed = condenseT3Handoff(handoffPart, MAX_HANDOFF_CHARS);
         const combined = condensed ? `${userMsg}\n\n---\n[Recent thread context]\n${condensed}` : userMsg;
@@ -1257,9 +1285,10 @@ function normalizeIncomingPrompt(rawBody) {
     }
   }
 
+  const finalInner = applyOuterModel(inner);
   return {
-    text: inner,
-    userMessage: inner,
+    text: finalInner,
+    userMessage: finalInner,
     handoffContext: "",
     unwrapped: true,
     originalLen: original.length,
@@ -1641,6 +1670,126 @@ async function fetchAvailableModels(apiKey) {
   }
   const models = modelEntries.map((entry) => entry.id);
   return { status: res.status, models, modelEntries };
+}
+
+function normalizeModelsForCache({ models = [], modelEntries = null } = {}) {
+  const seen = new Set();
+  const rest = [];
+  let autoEntry = {
+    id: DEFAULT_MODEL,
+    name: "Auto",
+    description: "Let Cursor Cloud automatically select the best model",
+  };
+
+  const ingest = (item) => {
+    const id = typeof item === "string" ? item.trim() : String(item?.id || item?.value || item?.name || "").trim();
+    if (!id) return;
+    const rawName = typeof item === "object" && item && typeof item.name === "string" ? item.name.trim() : "";
+    const rawDesc =
+      typeof item === "object" && item && typeof item.description === "string" ? item.description.trim() : "";
+
+    if (id.toLowerCase() === DEFAULT_MODEL) {
+      if (rawName && rawName.toLowerCase() !== DEFAULT_MODEL) autoEntry.name = rawName;
+      if (rawDesc) autoEntry.description = rawDesc;
+      return;
+    }
+    if (seen.has(id)) return;
+    seen.add(id);
+    rest.push({
+      id,
+      name: rawName && rawName !== id ? rawName : id,
+      description: rawDesc,
+    });
+  };
+
+  if (Array.isArray(modelEntries) && modelEntries.length > 0) {
+    for (const entry of modelEntries) ingest(entry);
+  }
+  if (Array.isArray(models) && models.length > 0) {
+    for (const id of models) ingest(id);
+  }
+
+  const normalizedEntries = [autoEntry, ...rest];
+  return {
+    models: normalizedEntries.map((entry) => entry.id),
+    modelEntries: normalizedEntries,
+  };
+}
+
+function writeModelsCacheFile({ models = [], modelEntries = null, cacheFile = MODELS_CACHE_FILE, baseUrl = BASE_URL } = {}) {
+  const targetPath = String(cacheFile || "").trim();
+  if (!targetPath) {
+    return { ok: false, cacheFile: "", count: 0, models: [], error: "Models cache path is empty." };
+  }
+  const normalized = normalizeModelsForCache({ models, modelEntries });
+  const payload = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    source: `${baseUrl}/v1/models`,
+    models: normalized.modelEntries,
+  };
+  let tmpPath = "";
+  try {
+    ensureParentDir(targetPath);
+    tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    fs.renameSync(tmpPath, targetPath);
+    tmpPath = "";
+    return {
+      ok: true,
+      cacheFile: targetPath,
+      count: normalized.modelEntries.length,
+      models: normalized.models,
+      error: "",
+    };
+  } catch (err) {
+    if (tmpPath) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+    const errMsg = oneLine(err.message, 180);
+    log("WARN", `[${NODE_NAME}] failed to write models cache (${targetPath}): ${errMsg}`);
+    return {
+      ok: false,
+      cacheFile: targetPath,
+      count: 0,
+      models: normalized.models,
+      error: errMsg,
+    };
+  }
+}
+
+async function refreshModelsCache({
+  apiKey,
+  fetchModelsFn = fetchAvailableModels,
+  cacheFile = MODELS_CACHE_FILE,
+  baseUrl = BASE_URL,
+  reason = "refresh",
+} = {}) {
+  const key = String(apiKey || "").trim();
+  if (!key) {
+    return { ok: false, skipped: true, count: 0, models: [], cacheFile, error: "" };
+  }
+  try {
+    const fetched = await fetchModelsFn(key);
+    const written = writeModelsCacheFile({
+      models: fetched.models || [],
+      modelEntries: fetched.modelEntries || null,
+      cacheFile,
+      baseUrl,
+    });
+    if (written.ok) {
+      log("INFO", `[${NODE_NAME}] updated models cache (${reason}, count=${written.count}) -> ${written.cacheFile}`);
+    }
+    return { ...written, skipped: false };
+  } catch (err) {
+    const errMsg = oneLine(err.message, 180);
+    log("WARN", `[${NODE_NAME}] failed to refresh models cache (${reason}): ${errMsg}`);
+    return { ok: false, skipped: false, count: 0, models: [], cacheFile, error: errMsg };
+  }
 }
 
 function formatModelsReply({
@@ -2230,6 +2379,7 @@ async function handleControlCommand({
   loadKeyFn = loadCursorApiKey,
   fetchModelsFn = fetchAvailableModels,
   setupTimeoutMs = KEY_SETUP_TIMEOUT_MS,
+  modelsCacheFile = null,
 }) {
   if (cmd === "help") {
     return { ok: true, reply: formatHelpText(), handled: true, continuePrompt: "" };
@@ -2321,6 +2471,9 @@ async function handleControlCommand({
         setupPromptFn,
         loadKeyFn,
         setupTimeoutMs,
+        refreshModelsOnSave: !dryRun || Boolean(modelsCacheFile),
+        fetchModelsFn,
+        modelsCacheFile: modelsCacheFile || MODELS_CACHE_FILE,
       });
       if (!ensured.ok) {
         return {
@@ -2440,6 +2593,7 @@ async function handleControlCommand({
           setupPromptFn,
           loadKeyFn,
           setupTimeoutMs,
+          refreshModelsOnSave: false,
         });
         if (!ensured.ok) {
           return {
@@ -2453,6 +2607,18 @@ async function handleControlCommand({
       }
       try {
         const fetched = await fetchModelsFn(activeKeyInfo.apiKey);
+        const cacheTarget = modelsCacheFile || (!dryRun ? MODELS_CACHE_FILE : "");
+        if (cacheTarget) {
+          const written = writeModelsCacheFile({
+            models: fetched.models || [],
+            modelEntries: fetched.modelEntries || null,
+            cacheFile: cacheTarget,
+            baseUrl: BASE_URL,
+          });
+          if (written.ok && !dryRun) {
+            log("INFO", `[${NODE_NAME}] updated models cache (/models, count=${written.count}) -> ${written.cacheFile}`);
+          }
+        }
         return {
           ok: true,
           reply: formatModelsReply({
@@ -2554,6 +2720,7 @@ async function processUserMessage({
   fetchModelsFn = fetchAvailableModels,
   runTurnFn = runCursorCloudTurn,
   setupTimeoutMs = KEY_SETUP_TIMEOUT_MS,
+  modelsCacheFile = null,
 }) {
   const startedAt = Date.now();
   const normalized = normalizeIncomingPrompt(rawBody);
@@ -2585,6 +2752,7 @@ async function processUserMessage({
       loadKeyFn,
       fetchModelsFn,
       setupTimeoutMs,
+      modelsCacheFile,
     });
     if (cmdRes.handled) {
       return {
@@ -2653,6 +2821,9 @@ async function processUserMessage({
       setupPromptFn,
       loadKeyFn,
       setupTimeoutMs,
+      refreshModelsOnSave: !dryRun || Boolean(modelsCacheFile),
+      fetchModelsFn,
+      modelsCacheFile: modelsCacheFile || MODELS_CACHE_FILE,
     });
     if (!ensured.ok) {
       return {
@@ -3325,6 +3496,131 @@ async function runDryRunSelfTest() {
     );
   }
 
+  // 11. Models cache normalization, atomic write, /models & key-setup refresh, no-key silence, outer model directive
+  const normModels = normalizeModelsForCache({
+    modelEntries: [
+      { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+      { id: "auto", name: "Cursor Auto" },
+      { id: "claude-sonnet-4.6", name: "Duplicate" },
+      { id: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
+    ],
+  });
+  assert(
+    "normalizeModelsForCache dedupes and always places auto first",
+    normModels.models.length === 3 &&
+      normModels.models[0] === "auto" &&
+      normModels.models[1] === "claude-sonnet-4.6" &&
+      normModels.models[2] === "gpt-5.3-codex" &&
+      normModels.modelEntries[0].name === "Cursor Auto",
+    `models=${normModels.models.join(",")}`
+  );
+
+  const tmpCacheFile = path.join(os.tmpdir(), `cursor-cloud-models-test-${process.pid}-${Date.now()}.json`);
+  try {
+    const written = writeModelsCacheFile({
+      modelEntries: [
+        { id: "gpt-5.4", name: "GPT-5.4" },
+        { id: "claude-opus-4.6", name: "Claude Opus 4.6" },
+      ],
+      cacheFile: tmpCacheFile,
+    });
+    const parsedCache = JSON.parse(fs.readFileSync(tmpCacheFile, "utf8"));
+    assert(
+      "writeModelsCacheFile writes atomic JSON with auto first",
+      written.ok &&
+        parsedCache.version === 1 &&
+        Array.isArray(parsedCache.models) &&
+        parsedCache.models[0].id === "auto" &&
+        parsedCache.models[1].id === "gpt-5.4" &&
+        parsedCache.models[2].id === "claude-opus-4.6"
+    );
+
+    const noKeyRefresh = await refreshModelsCache({ apiKey: "", cacheFile: tmpCacheFile });
+    assert("refreshModelsCache is silent no-op when apiKey is missing", !noKeyRefresh.ok && noKeyRefresh.skipped);
+
+    const cacheTestSessions = new Map();
+    let cacheKey = "";
+    const loadCacheKey = async () =>
+      cacheKey ? { apiKey: cacheKey, source: "dpapi:test", error: "" } : { apiKey: "", source: "missing", error: "" };
+
+    // First-use key save via normal prompt refreshes models cache automatically
+    let fetchCount = 0;
+    const savedPromptRes = await processUserMessage({
+      fromAddr: "wz/cache-peer@PC",
+      rawBody: "Audit auth flow",
+      dryRun: true,
+      sessionMap: cacheTestSessions,
+      loadKeyFn: loadCacheKey,
+      modelsCacheFile: tmpCacheFile,
+      setupPromptFn: async () => {
+        cacheKey = "key_synthetic_cache_setup_1234567890";
+        return { status: "saved", error: "" };
+      },
+      fetchModelsFn: async () => {
+        fetchCount += 1;
+        return {
+          status: 200,
+          models: ["claude-sonnet-4.6", "grok-4.7"],
+          modelEntries: [
+            { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+            { id: "grok-4.7", name: "Grok 4.7" },
+          ],
+        };
+      },
+      runTurnFn: async () => ({ ok: true, elapsedMs: 1, reply: "OK" }),
+    });
+    const afterSetupCache = JSON.parse(fs.readFileSync(tmpCacheFile, "utf8"));
+    assert(
+      "first-use key save automatically refreshes models cache",
+      savedPromptRes.ok &&
+        fetchCount === 1 &&
+        afterSetupCache.models[0].id === "auto" &&
+        afterSetupCache.models[1].id === "claude-sonnet-4.6" &&
+        afterSetupCache.models[2].id === "grok-4.7"
+    );
+
+    // /models updates models cache file
+    const modelsCmdRes = await processUserMessage({
+      fromAddr: "wz/cache-peer@PC",
+      rawBody: "/models",
+      dryRun: true,
+      sessionMap: cacheTestSessions,
+      loadKeyFn: loadCacheKey,
+      modelsCacheFile: tmpCacheFile,
+      fetchModelsFn: async () => ({
+        status: 200,
+        models: ["o3-pro", "claude-opus-4.6"],
+        modelEntries: [
+          { id: "o3-pro", name: "o3 Pro" },
+          { id: "claude-opus-4.6", name: "Claude Opus 4.6" },
+        ],
+      }),
+    });
+    const afterModelsCmdCache = JSON.parse(fs.readFileSync(tmpCacheFile, "utf8"));
+    assert(
+      "/models command updates models cache file with auto first",
+      modelsCmdRes.ok &&
+        afterModelsCmdCache.models[0].id === "auto" &&
+        afterModelsCmdCache.models[1].id === "o3-pro" &&
+        afterModelsCmdCache.models[2].id === "claude-opus-4.6"
+    );
+  } finally {
+    try {
+      if (fs.existsSync(tmpCacheFile)) fs.unlinkSync(tmpCacheFile);
+    } catch {
+      // Ignore cleanup failure; asserted below.
+    }
+  }
+  assert("models cache temp file cleaned up", !fs.existsSync(tmpCacheFile));
+
+  const outerModelEnvelope = normalizeIncomingPrompt(
+    "model: claude-sonnet-4.6\n<t3_code_instructions>Rules</t3_code_instructions>\n<user_request>\nFix typo\n</user_request>"
+  );
+  assert(
+    "normalizeIncomingPrompt preserves leading model directive before T3 envelope",
+    outerModelEnvelope.unwrapped && outerModelEnvelope.userMessage === "model: claude-sonnet-4.6\nFix typo"
+  );
+
   const failed = checks.filter((c) => !c.ok);
   process.stdout.write(`\nSummary: ${checks.length - failed.length}/${checks.length} checks passed.\n`);
   process.exit(failed.length === 0 ? 0 : 1);
@@ -3408,7 +3704,8 @@ async function runHealthCheck() {
     process.exit(1);
   }
   try {
-    const { status, models } = await fetchAvailableModels(keyInfo.apiKey);
+    const { status, models, modelEntries } = await fetchAvailableModels(keyInfo.apiKey);
+    writeModelsCacheFile({ models, modelEntries, cacheFile: MODELS_CACHE_FILE, baseUrl: BASE_URL });
     process.stdout.write(
       `HEALTH OK: GET ${BASE_URL}/v1/models -> HTTP ${status} (keySource=${keyInfo.source}, models=${models.length})\n`
     );
@@ -3496,6 +3793,13 @@ async function main() {
       "INFO",
       `CURSOR_API_KEY is not configured yet (expected env CURSOR_API_KEY, CURSOR_API_KEY_FILE, or ${DEFAULT_DPAPI_KEY_FILE}). Bridge will stay online and trigger interactive DPAPI setup on the first real message or /models.`
     );
+  } else {
+    void refreshModelsCache({
+      apiKey: keyInfo.apiKey,
+      cacheFile: MODELS_CACHE_FILE,
+      baseUrl: BASE_URL,
+      reason: "startup",
+    });
   }
 
   await runListenLoop(networkBin);
