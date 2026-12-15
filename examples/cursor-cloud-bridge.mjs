@@ -6,9 +6,12 @@
  * T3 Code handoff envelope unwrapping, per-peer session continuity, and `--reply-to` threading.
  *
  * How it works:
- *   1. Loads `CURSOR_API_KEY` from environment (`CURSOR_API_KEY`) or private key file
- *      (`CURSOR_API_KEY_FILE`, `~/.config/cursor/api-key.txt`, or `~/.cloud-acp/credentials.json`),
- *      registering the secret (and its Basic auth token) for redaction so it is never logged or echoed.
+ *   1. Loads `CURSOR_API_KEY` by priority:
+ *      (1) `CURSOR_API_KEY` environment variable;
+ *      (2) `CURSOR_API_KEY_FILE` environment variable (auto-decrypts `.dpapi` via Windows DPAPI, else plaintext);
+ *      (3) Default Windows DPAPI encrypted file `~/.config/cursor/api-key.dpapi` (preferred, zero plaintext on disk);
+ *      (4) Legacy fallbacks `~/.config/cursor/api-key.txt` or `~/.cloud-acp/credentials.json`.
+ *      Registers the secret (and its Basic auth token) for redaction so it is never logged or echoed.
  *   2. Runs a supervised `reason-network listen --as <name> --wait <secs>` loop with exponential
  *      backoff, clean child environment, `cwd = ~`, PID lock, and descriptive `doing` status.
  *   3. On an incoming Reason Network message:
@@ -22,13 +25,16 @@
  *        links via `reason-network send <from> --from <name> --reply-to <id> -`.
  *
  * CLI flags:
- *   --dry-run   Run offline self-tests (config, T3 envelope unwrap, directives, commands, repo parsing)
- *   --health    Perform a read-only `GET /v1/models` connectivity check (never prints credentials)
- *   --console   Mirror log lines to stdout even when non-TTY
+ *   --dry-run             Run offline self-tests (config, T3 envelope unwrap, directives, commands, repo parsing, DPAPI round-trip)
+ *   --health              Perform a read-only `GET /v1/models` connectivity check (never prints credentials)
+ *   --key-status          Check local credential availability and source without network calls (never prints credentials)
+ *   --set-key-file <path> Read API key from `<path>`, encrypt with Windows DPAPI (CurrentUser), and save to `~/.config/cursor/api-key.dpapi`
+ *   --set-key-stdin       Read API key from stdin, encrypt with Windows DPAPI (CurrentUser), and save to `~/.config/cursor/api-key.dpapi`
+ *   --console             Mirror log lines to stdout even when non-TTY
  *
  * Environment overrides (optional; defaults work out of the box):
- *   CURSOR_API_KEY                   Cursor Cloud API key (or use ~/.config/cursor/api-key.txt)
- *   CURSOR_API_KEY_FILE              Explicit path to private API key file
+ *   CURSOR_API_KEY                   Cursor Cloud API key (or use ~/.config/cursor/api-key.dpapi)
+ *   CURSOR_API_KEY_FILE              Explicit path to private API key file (`.dpapi` auto-decrypted via Windows DPAPI)
  *   CURSOR_CLOUD_BASE_URL            API base URL (default: https://api.cursor.com)
  *   CURSOR_CLOUD_DEFAULT_REPO        Default GitHub repo (default: weugit/reason-network)
  *   CURSOR_CLOUD_DEFAULT_BRANCH      Default source branch/ref (default: main)
@@ -53,8 +59,11 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 
 const ACP_DIR = path.join(os.homedir(), ".reason", "acp");
-const DEFAULT_KEY_FILE = path.join(os.homedir(), ".config", "cursor", "api-key.txt");
+const DEFAULT_DPAPI_KEY_FILE = path.join(os.homedir(), ".config", "cursor", "api-key.dpapi");
+const DEFAULT_LEGACY_KEY_FILE = path.join(os.homedir(), ".config", "cursor", "api-key.txt");
 const CLOUD_ACP_CREDS_FILE = path.join(os.homedir(), ".cloud-acp", "credentials.json");
+const DPAPI_ENTROPY = "reason-network-cursor-cloud-v1";
+const DPAPI_TIMEOUT_MS = 15_000;
 const DEFAULT_LOG_FILE = path.join(ACP_DIR, "cursor-cloud-bridge.log");
 const DEFAULT_PID_FILE = path.join(ACP_DIR, "cursor-cloud-bridge.pid");
 const DEFAULT_STATE_FILE = path.join(ACP_DIR, "cursor-cloud-sessions.json");
@@ -116,6 +125,40 @@ const TERMINAL_FAILURE_STATUSES = new Set(["FAILED", "ERROR", "CANCELLED", "EXPI
 const activeChildren = new Set();
 const runtimeSecrets = new Set();
 const peerSessions = new Map();
+const dpapiKeyCache = new Map();
+
+const DPAPI_PROTECT_PS = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -AssemblyName System.Security",
+  "$ms = New-Object System.IO.MemoryStream",
+  "[Console]::OpenStandardInput().CopyTo($ms)",
+  "$plain = $ms.ToArray()",
+  "if ($plain.Length -eq 0) { throw 'Empty secret input' }",
+  `$entropy = [System.Text.Encoding]::UTF8.GetBytes('${DPAPI_ENTROPY}')`,
+  "$protected = [System.Security.Cryptography.ProtectedData]::Protect($plain, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
+  "[Array]::Clear($plain, 0, $plain.Length)",
+  "$b64 = [Convert]::ToBase64String($protected)",
+  "$out = [System.Text.Encoding]::ASCII.GetBytes($b64)",
+  "$stdout = [Console]::OpenStandardOutput()",
+  "$stdout.Write($out, 0, $out.Length)",
+  "$stdout.Flush()",
+].join("; ");
+
+const DPAPI_UNPROTECT_PS = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -AssemblyName System.Security",
+  "$ms = New-Object System.IO.MemoryStream",
+  "[Console]::OpenStandardInput().CopyTo($ms)",
+  "$b64 = [System.Text.Encoding]::ASCII.GetString($ms.ToArray()).Trim()",
+  "if (-not $b64) { throw 'Empty DPAPI payload' }",
+  "$protected = [Convert]::FromBase64String($b64)",
+  `$entropy = [System.Text.Encoding]::UTF8.GetBytes('${DPAPI_ENTROPY}')`,
+  "$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($protected, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
+  "$stdout = [Console]::OpenStandardOutput()",
+  "$stdout.Write($plain, 0, $plain.Length)",
+  "$stdout.Flush()",
+  "[Array]::Clear($plain, 0, $plain.Length)",
+].join("; ");
 
 let shuttingDown = false;
 let pidLockOwned = false;
@@ -289,6 +332,21 @@ function resolveNetworkBin() {
   return exe;
 }
 
+function isDpapiPath(filePath) {
+  return /\.dpapi$/i.test(String(filePath || "").trim());
+}
+
+function resolvePowerShellBin() {
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+  const fullPath = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  try {
+    if (fs.existsSync(fullPath)) return fullPath;
+  } catch {
+    // Fallback to PATH lookup.
+  }
+  return "powershell.exe";
+}
+
 function parseKeyFileContent(rawContent) {
   const lines = String(rawContent || "")
     .replace(/^\uFEFF/, "")
@@ -305,46 +363,228 @@ function parseKeyFileContent(rawContent) {
   return lines[0].replace(/^["']|["']$/g, "").trim();
 }
 
-function loadCursorApiKey() {
+function parsePlaintextKeyFile(filePath) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  if (/\.json$/i.test(filePath)) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && typeof parsed.CURSOR_API_KEY === "string") {
+        return parsed.CURSOR_API_KEY.trim();
+      }
+    } catch {
+      // Fall through to generic line parser.
+    }
+  }
+  return parseKeyFileContent(raw);
+}
+
+async function dpapiProtectToBase64(plaintext) {
+  if (process.platform !== "win32") {
+    throw new Error("Windows DPAPI encryption is only supported on Windows (win32).");
+  }
+  const secret = String(plaintext || "").replace(/^\uFEFF/, "").trim();
+  if (!secret) {
+    throw new Error("API key is empty.");
+  }
+  registerSecret(secret);
+
+  const res = await runProcess(
+    resolvePowerShellBin(),
+    ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_PROTECT_PS],
+    {
+      timeoutMs: DPAPI_TIMEOUT_MS,
+      stdinText: secret,
+    }
+  );
+  if (res.timedOut) {
+    throw new Error(`Windows DPAPI encryption timed out after ${DPAPI_TIMEOUT_MS}ms.`);
+  }
+  if (res.code !== 0) {
+    throw new Error(`Windows DPAPI encryption failed (code=${res.code}): ${oneLine(res.stderr || res.stdout, 200)}`);
+  }
+
+  const b64 = String(res.stdout || "").replace(/\s+/g, "");
+  if (!b64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    throw new Error("Windows DPAPI encryption returned invalid Base64 output.");
+  }
+  if (b64.includes(secret)) {
+    throw new Error("DPAPI safety check failed: ciphertext unexpectedly contained plaintext.");
+  }
+  return b64;
+}
+
+async function dpapiUnprotectFromBase64(base64Payload) {
+  if (process.platform !== "win32") {
+    throw new Error("Windows DPAPI decryption is only supported on Windows (win32).");
+  }
+  const cleanB64 = String(base64Payload || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/\s+/g, "");
+  if (!cleanB64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+    throw new Error("Invalid Base64 content in DPAPI credential file.");
+  }
+
+  const res = await runProcess(
+    resolvePowerShellBin(),
+    ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_UNPROTECT_PS],
+    {
+      timeoutMs: DPAPI_TIMEOUT_MS,
+      stdinText: cleanB64,
+    }
+  );
+  if (res.timedOut) {
+    throw new Error(`Windows DPAPI decryption timed out after ${DPAPI_TIMEOUT_MS}ms.`);
+  }
+  if (res.code !== 0) {
+    throw new Error(`Windows DPAPI decryption failed (code=${res.code}): ${oneLine(res.stderr || res.stdout, 200)}`);
+  }
+
+  const plain = String(res.stdout || "").replace(/^\uFEFF/, "").trim();
+  if (plain) {
+    registerSecret(plain);
+  }
+  return plain;
+}
+
+async function writeDpapiKeyFile(filePath, rawKeyContent) {
+  const key = parseKeyFileContent(rawKeyContent);
+  if (!key) {
+    throw new Error("API key is empty.");
+  }
+  registerSecret(key);
+
+  const b64 = await dpapiProtectToBase64(key);
+  ensureParentDir(filePath);
+
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = `${b64}\n`;
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
+  }
+
+  dpapiKeyCache.delete(path.resolve(filePath));
+
+  const onDisk = fs.readFileSync(filePath, "utf8");
+  const plainB64 = Buffer.from(key, "utf8").toString("base64");
+  if (onDisk.includes(key) || (plainB64.length >= 12 && onDisk.includes(plainB64))) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // Best-effort removal.
+    }
+    throw new Error("DPAPI disk verification failed: credential file contained plaintext material.");
+  }
+
+  return {
+    filePath,
+    bytes: Buffer.byteLength(payload, "utf8"),
+  };
+}
+
+async function readDpapiKeyFile(filePath, options = {}) {
+  const { bypassCache = false } = options;
+  const resolved = path.resolve(filePath);
+  const stat = fs.statSync(resolved);
+  const cached = dpapiKeyCache.get(resolved);
+  if (!bypassCache && cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.apiKey) {
+    registerSecret(cached.apiKey);
+    return cached.apiKey;
+  }
+
+  const raw = fs.readFileSync(resolved, "utf8");
+  const decrypted = await dpapiUnprotectFromBase64(raw);
+  const key = parseKeyFileContent(decrypted);
+  if (key) {
+    registerSecret(key);
+    dpapiKeyCache.set(resolved, { mtimeMs: stat.mtimeMs, size: stat.size, apiKey: key });
+  }
+  return key;
+}
+
+async function loadCursorApiKey(options = {}) {
+  let lastError = "";
+
+  // 1. Environment variable CURSOR_API_KEY
   const envVal = String(process.env.CURSOR_API_KEY || "").trim();
   if (envVal) {
     registerSecret(envVal);
-    return { apiKey: envVal, source: "env:CURSOR_API_KEY" };
+    return { apiKey: envVal, source: "env:CURSOR_API_KEY", error: "" };
   }
 
+  // 2. Environment variable CURSOR_API_KEY_FILE (.dpapi auto-decrypted, else plaintext)
   const explicitFile = String(process.env.CURSOR_API_KEY_FILE || "").trim();
-  const candidateFiles = [];
-  if (explicitFile) candidateFiles.push(explicitFile);
-  if (!candidateFiles.includes(DEFAULT_KEY_FILE)) candidateFiles.push(DEFAULT_KEY_FILE);
-
-  for (const filePath of candidateFiles) {
+  if (explicitFile) {
     try {
-      if (!fs.existsSync(filePath)) continue;
-      const key = parseKeyFileContent(fs.readFileSync(filePath, "utf8"));
-      if (key) {
-        registerSecret(key);
-        return { apiKey: key, source: `file:${filePath}` };
+      if (fs.existsSync(explicitFile)) {
+        const key = isDpapiPath(explicitFile)
+          ? await readDpapiKeyFile(explicitFile, options)
+          : parsePlaintextKeyFile(explicitFile);
+        if (key) {
+          registerSecret(key);
+          return {
+            apiKey: key,
+            source: `${isDpapiPath(explicitFile) ? "dpapi" : "file"}:${explicitFile}`,
+            error: "",
+          };
+        }
       }
-    } catch {
-      // Ignore unreadable candidate file and continue.
+    } catch (err) {
+      lastError = oneLine(err.message, 180);
     }
   }
 
-  // Fallback: check cloud-acp managed credentials.json if present.
+  // 3. Default DPAPI encrypted credential file (preferred, zero plaintext on disk)
+  if (!explicitFile || path.resolve(explicitFile) !== path.resolve(DEFAULT_DPAPI_KEY_FILE)) {
+    try {
+      if (fs.existsSync(DEFAULT_DPAPI_KEY_FILE)) {
+        const key = await readDpapiKeyFile(DEFAULT_DPAPI_KEY_FILE, options);
+        if (key) {
+          registerSecret(key);
+          return { apiKey: key, source: `dpapi:${DEFAULT_DPAPI_KEY_FILE}`, error: "" };
+        }
+      }
+    } catch (err) {
+      lastError = oneLine(err.message, 180);
+    }
+  }
+
+  // 4. Legacy fallbacks: ~/.config/cursor/api-key.txt and ~/.cloud-acp/credentials.json
+  if (!explicitFile || path.resolve(explicitFile) !== path.resolve(DEFAULT_LEGACY_KEY_FILE)) {
+    try {
+      if (fs.existsSync(DEFAULT_LEGACY_KEY_FILE)) {
+        const key = parsePlaintextKeyFile(DEFAULT_LEGACY_KEY_FILE);
+        if (key) {
+          registerSecret(key);
+          return { apiKey: key, source: `file:${DEFAULT_LEGACY_KEY_FILE}`, error: "" };
+        }
+      }
+    } catch {
+      // Ignore unreadable legacy file and continue.
+    }
+  }
+
   try {
     if (fs.existsSync(CLOUD_ACP_CREDS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(CLOUD_ACP_CREDS_FILE, "utf8"));
       const key = typeof parsed?.CURSOR_API_KEY === "string" ? parsed.CURSOR_API_KEY.trim() : "";
       if (key) {
         registerSecret(key);
-        return { apiKey: key, source: `file:${CLOUD_ACP_CREDS_FILE}` };
+        return { apiKey: key, source: `file:${CLOUD_ACP_CREDS_FILE}`, error: "" };
       }
     }
   } catch {
     // Ignore missing or invalid cloud-acp credentials file.
   }
 
-  return { apiKey: "", source: "missing" };
+  return { apiKey: "", source: "missing", error: lastError };
 }
 
 function cleanEnv() {
@@ -1384,7 +1624,7 @@ async function handleControlCommand({ cmd, rest, session, keyInfo, dryRun = fals
     }
     if (session.prUrl) lines.push(`- **Pull Request**: ${session.prUrl}`);
     lines.push(
-      `- **API Key**: ${keyInfo.apiKey ? `configured (${keyInfo.source})` : `MISSING (set CURSOR_API_KEY or write ${DEFAULT_KEY_FILE})`}`
+      `- **API Key**: ${keyInfo.apiKey ? `configured (${keyInfo.source})` : `MISSING (run start-cursor-cloud-bridge.ps1 -Setup or --set-key-file to save ${DEFAULT_DPAPI_KEY_FILE})`}`
     );
     return { ok: true, reply: lines.join("\n"), handled: true, continuePrompt: "" };
   }
@@ -1427,7 +1667,7 @@ async function handleControlCommand({ cmd, rest, session, keyInfo, dryRun = fals
     if (!keyInfo.apiKey) {
       return {
         ok: false,
-        reply: `Cannot archive \`${targetId}\`: CURSOR_API_KEY is missing. Set CURSOR_API_KEY or write \`${DEFAULT_KEY_FILE}\`.`,
+        reply: `Cannot archive \`${targetId}\`: CURSOR_API_KEY is missing. Run \`start-cursor-cloud-bridge.ps1 -Setup\` or save an encrypted key to \`${DEFAULT_DPAPI_KEY_FILE}\`.`,
         handled: true,
         continuePrompt: "",
       };
@@ -1619,7 +1859,7 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
   const normalized = normalizeIncomingPrompt(rawBody);
   const key = peerSessionKey(fromAddr);
   const session = getOrCreateSession(key, sessionMap);
-  const keyInfo = loadCursorApiKey();
+  const keyInfo = await loadCursorApiKey();
 
   if (!normalized.userMessage) {
     return {
@@ -1708,7 +1948,7 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
       elapsedMs: Date.now() - startedAt,
       reply: [
         `[Cursor Cloud Bridge] Missing \`CURSOR_API_KEY\`.`,
-        `Please set environment variable \`CURSOR_API_KEY\` or write your API key to \`${DEFAULT_KEY_FILE}\`, then retry.`,
+        `Please run \`start-cursor-cloud-bridge.ps1 -Setup\` or save an encrypted key to \`${DEFAULT_DPAPI_KEY_FILE}\` via \`--set-key-file\` / \`--set-key-stdin\`, then retry.`,
       ].join("\n"),
       normalized,
       session,
@@ -1882,12 +2122,12 @@ async function runDryRunSelfTest() {
   };
 
   const defaults = getDefaultConfig();
-  const keyInfo = loadCursorApiKey();
+  const keyInfo = await loadCursorApiKey();
   const networkBin = resolveNetworkBin();
 
   process.stdout.write("=== cursor-cloud-bridge --dry-run ===\n");
   process.stdout.write(
-    `Config: node=${NODE_NAME}, doing="${DOING_TEXT}", baseUrl=${BASE_URL}, defaultRepo=${defaults.repo}, defaultBranch=${defaults.branch}, defaultModel=${defaults.model}, networkBin=${networkBin}, apiKey=${keyInfo.apiKey ? `present (${keyInfo.source})` : `missing (expected env CURSOR_API_KEY or ${DEFAULT_KEY_FILE})`}\n`
+    `Config: node=${NODE_NAME}, doing="${DOING_TEXT}", baseUrl=${BASE_URL}, defaultRepo=${defaults.repo}, defaultBranch=${defaults.branch}, defaultModel=${defaults.model}, networkBin=${networkBin}, apiKey=${keyInfo.apiKey ? `present (${keyInfo.source})` : `missing (expected env CURSOR_API_KEY or ${DEFAULT_DPAPI_KEY_FILE})`}\n`
   );
 
   // 1. Repo normalization checks
@@ -2051,16 +2291,150 @@ async function runDryRunSelfTest() {
   runtimeSecrets.delete(dummyBasic);
   assert("secret redaction scrubs raw key and Basic auth", !redacted.includes(dummySecret) && !redacted.includes(dummyBasic));
 
+  // 6. Windows DPAPI end-to-end round-trip test (synthetic dummy key -> temp .dpapi -> disk check -> decrypt -> cleanup)
+  if (process.platform === "win32") {
+    const dpapiDummy = `key_dpapi_dryrun_test_${process.pid}_${Date.now()}_alpha987654321`;
+    const dpapiDummyBasic = Buffer.from(`${dpapiDummy}:`, "utf8").toString("base64");
+    const dpapiDummyB64 = Buffer.from(dpapiDummy, "utf8").toString("base64");
+    const tmpDpapiFile = path.join(os.tmpdir(), `cursor-cloud-bridge-dpapi-test-${process.pid}-${Date.now()}.dpapi`);
+    const prevEnvKey = process.env.CURSOR_API_KEY;
+    const prevEnvFile = process.env.CURSOR_API_KEY_FILE;
+
+    try {
+      await writeDpapiKeyFile(tmpDpapiFile, dpapiDummy);
+      const rawDiskContent = fs.readFileSync(tmpDpapiFile, "utf8").trim();
+      const diskNoPlaintext =
+        rawDiskContent.length > 0 &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(rawDiskContent) &&
+        !rawDiskContent.includes(dpapiDummy) &&
+        !rawDiskContent.includes(dpapiDummyB64);
+      assert(
+        "DPAPI temp file contains Base64 ciphertext with zero plaintext",
+        diskNoPlaintext,
+        `bytes=${Buffer.byteLength(rawDiskContent, "utf8")}`
+      );
+
+      const decryptedDirect = await readDpapiKeyFile(tmpDpapiFile, { bypassCache: true });
+      assert("DPAPI decrypt restores exact synthetic key", decryptedDirect === dpapiDummy);
+
+      delete process.env.CURSOR_API_KEY;
+      process.env.CURSOR_API_KEY_FILE = tmpDpapiFile;
+      const loadedViaEnvFile = await loadCursorApiKey({ bypassCache: true });
+      assert(
+        "loadCursorApiKey auto-decrypts CURSOR_API_KEY_FILE (.dpapi)",
+        loadedViaEnvFile.apiKey === dpapiDummy && loadedViaEnvFile.source === `dpapi:${tmpDpapiFile}`,
+        `source=${loadedViaEnvFile.source}`
+      );
+
+      const envOverrideDummy = "key_env_override_dummy_9876543210";
+      const envOverrideBasic = Buffer.from(`${envOverrideDummy}:`, "utf8").toString("base64");
+      process.env.CURSOR_API_KEY = envOverrideDummy;
+      const loadedViaEnv = await loadCursorApiKey({ bypassCache: true });
+      runtimeSecrets.delete(envOverrideDummy);
+      runtimeSecrets.delete(envOverrideBasic);
+      assert(
+        "loadCursorApiKey prioritizes CURSOR_API_KEY over CURSOR_API_KEY_FILE",
+        loadedViaEnv.apiKey === envOverrideDummy && loadedViaEnv.source === "env:CURSOR_API_KEY"
+      );
+    } catch (err) {
+      assert("DPAPI end-to-end round-trip", false, oneLine(err.message, 220));
+    } finally {
+      if (prevEnvKey === undefined) delete process.env.CURSOR_API_KEY;
+      else process.env.CURSOR_API_KEY = prevEnvKey;
+      if (prevEnvFile === undefined) delete process.env.CURSOR_API_KEY_FILE;
+      else process.env.CURSOR_API_KEY_FILE = prevEnvFile;
+
+      dpapiKeyCache.delete(path.resolve(tmpDpapiFile));
+      runtimeSecrets.delete(dpapiDummy);
+      runtimeSecrets.delete(dpapiDummyBasic);
+      try {
+        if (fs.existsSync(tmpDpapiFile)) fs.unlinkSync(tmpDpapiFile);
+      } catch {
+        // Ignore cleanup failure; asserted below.
+      }
+    }
+    assert("DPAPI temp file cleaned up", !fs.existsSync(tmpDpapiFile));
+  }
+
   const failed = checks.filter((c) => !c.ok);
   process.stdout.write(`\nSummary: ${checks.length - failed.length}/${checks.length} checks passed.\n`);
   process.exit(failed.length === 0 ? 0 : 1);
 }
 
+function getCliArgValue(flag) {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === flag) {
+      return { present: true, value: i + 1 < argv.length ? argv[i + 1] : "" };
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return { present: true, value: arg.slice(flag.length + 1) };
+    }
+  }
+  return { present: false, value: "" };
+}
+
+function readStdinUtf8() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8")));
+    process.stdin.on("error", reject);
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+async function runSetKeyFile(sourcePathArg) {
+  const rawPath = String(sourcePathArg || "").trim();
+  if (!rawPath) {
+    process.stderr.write("ERROR: Missing path argument. Usage: cursor-cloud-bridge.mjs --set-key-file <path>\n");
+    process.exit(1);
+  }
+  const resolvedSource = path.resolve(rawPath);
+  if (!fs.existsSync(resolvedSource)) {
+    process.stderr.write(`ERROR: Source key file not found: ${resolvedSource}\n`);
+    process.exit(1);
+  }
+  try {
+    const rawContent = fs.readFileSync(resolvedSource, "utf8");
+    const result = await writeDpapiKeyFile(DEFAULT_DPAPI_KEY_FILE, rawContent);
+    process.stdout.write(`OK: Saved DPAPI-encrypted Cursor API key to ${result.filePath}\n`);
+    process.exit(0);
+  } catch (err) {
+    process.stderr.write(`ERROR: Failed to save DPAPI-encrypted key: ${oneLine(err.message, 240)}\n`);
+    process.exit(1);
+  }
+}
+
+async function runSetKeyStdin() {
+  try {
+    const rawContent = await readStdinUtf8();
+    const result = await writeDpapiKeyFile(DEFAULT_DPAPI_KEY_FILE, rawContent);
+    process.stdout.write(`OK: Saved DPAPI-encrypted Cursor API key to ${result.filePath}\n`);
+    process.exit(0);
+  } catch (err) {
+    process.stderr.write(`ERROR: Failed to save DPAPI-encrypted key from stdin: ${oneLine(err.message, 240)}\n`);
+    process.exit(1);
+  }
+}
+
+async function runKeyStatusCheck() {
+  const keyInfo = await loadCursorApiKey({ bypassCache: true });
+  if (keyInfo.apiKey) {
+    process.stdout.write(`KEY OK: ${keyInfo.source}\n`);
+    process.exit(0);
+  }
+  const errNote = keyInfo.error ? ` (error: ${keyInfo.error})` : "";
+  process.stdout.write(`KEY MISSING${errNote}\n`);
+  process.exit(1);
+}
+
 async function runHealthCheck() {
-  const keyInfo = loadCursorApiKey();
+  const keyInfo = await loadCursorApiKey({ bypassCache: true });
   if (!keyInfo.apiKey) {
+    const errNote = keyInfo.error ? ` [dpapi error: ${keyInfo.error}]` : "";
     process.stdout.write(
-      `HEALTH FAIL: CURSOR_API_KEY missing (checked env CURSOR_API_KEY, ${DEFAULT_KEY_FILE}, ${CLOUD_ACP_CREDS_FILE})\n`
+      `HEALTH FAIL: CURSOR_API_KEY missing (checked env CURSOR_API_KEY, CURSOR_API_KEY_FILE, ${DEFAULT_DPAPI_KEY_FILE}, ${DEFAULT_LEGACY_KEY_FILE}, ${CLOUD_ACP_CREDS_FILE})${errNote}\n`
     );
     process.exit(1);
   }
@@ -2098,6 +2472,19 @@ function shutdown(signalName) {
 }
 
 async function main() {
+  const setKeyFileArg = getCliArgValue("--set-key-file");
+  if (setKeyFileArg.present) {
+    await runSetKeyFile(setKeyFileArg.value);
+    return;
+  }
+  if (process.argv.includes("--set-key-stdin")) {
+    await runSetKeyStdin();
+    return;
+  }
+  if (process.argv.includes("--key-status")) {
+    await runKeyStatusCheck();
+    return;
+  }
   if (process.argv.includes("--dry-run")) {
     await runDryRunSelfTest();
     return;
@@ -2127,7 +2514,7 @@ async function main() {
 
   const networkBin = resolveNetworkBin();
   const defaults = getDefaultConfig();
-  const keyInfo = loadCursorApiKey();
+  const keyInfo = await loadCursorApiKey();
 
   log(
     "INFO",
@@ -2137,7 +2524,7 @@ async function main() {
   if (!keyInfo.apiKey) {
     log(
       "WARN",
-      `CURSOR_API_KEY is not configured yet (expected env CURSOR_API_KEY or ${DEFAULT_KEY_FILE}). Bridge will stay online and check for the key dynamically on each request.`
+      `CURSOR_API_KEY is not configured yet (expected env CURSOR_API_KEY, CURSOR_API_KEY_FILE, or ${DEFAULT_DPAPI_KEY_FILE}). Bridge will stay online and check for the key dynamically on each request.`
     );
   }
 
