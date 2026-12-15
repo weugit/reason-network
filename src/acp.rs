@@ -31,7 +31,11 @@ const AUTH_METHOD_ID: &str = "reason-network-setup";
 const AUTO_TARGET: &str = "auto";
 const CURSOR_MODEL_CONFIG_ID: &str = "cursor_model";
 const CURSOR_MODELS_CACHE_ENV: &str = "RN_CURSOR_MODELS_CACHE";
-const MAX_CURSOR_MODEL_OPTIONS: usize = 64;
+const MAX_MODEL_OPTIONS: usize = 64;
+const CHATGPT_MODEL_CONFIG_ID: &str = "chatgpt_model";
+const CHATGPT_EFFORT_CONFIG_ID: &str = "chatgpt_effort";
+const CHATGPT_EFFORTS: [(&str, &str); 5] =
+    [("default", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra High (xhigh)")];
 const DEFAULT_WAIT_SECS: u64 = 300;
 const INBOX_CHUNK_SECS: u64 = 15;
 const DEFAULT_WAKEUP_COOLDOWN_SECS: u64 = 60;
@@ -282,6 +286,38 @@ enum HistoryItem {
     Agent(String),
 }
 
+#[derive(Clone)]
+struct ModelSettings {
+    cursor_model: String,
+    chatgpt_model: String,
+    chatgpt_effort: String,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self { cursor_model: AUTO_TARGET.into(), chatgpt_model: AUTO_TARGET.into(), chatgpt_effort: "default".into() }
+    }
+}
+
+impl ModelSettings {
+    fn prompt_body(&self, target: &str, body: &str) -> String {
+        if !is_chatgpt_cf_target(target) {
+            return apply_cursor_model_directive(target, &self.cursor_model, body);
+        }
+        if (self.chatgpt_model == AUTO_TARGET && self.chatgpt_effort == "default") || body.trim_start().starts_with('/')
+        {
+            return body.to_string();
+        }
+        let offset = find_t3_user_message_offset(body, true).unwrap_or(0);
+        let (prefix, tail) = body.split_at(offset);
+        let user = tail.split_once("</user_request>").map_or(tail, |(text, _)| text).trim();
+        if user.is_empty() || user.starts_with('/') || user.contains("[CLOUD-TASK-SPEC") {
+            return body.to_string();
+        }
+        format!("{prefix}[CLOUD-TASK-SPEC model={} effort={}]\n{tail}", self.chatgpt_model, self.chatgpt_effort)
+    }
+}
+
 struct AcpSession {
     session_id: String,
     key: String,
@@ -289,7 +325,7 @@ struct AcpSession {
     cwd: String,
     repo: Option<String>,
     target: String,
-    cursor_model: String,
+    models: ModelSettings,
     title: Option<String>,
     updated_at: String,
     closed: bool,
@@ -560,7 +596,7 @@ fn handle_initialize(params: &Value) -> Value {
         "agentInfo": {
             "name": crate::AGENT_NAME,
             "title": "Reason Network",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": "0.12.18-acp.8",
         },
         "authMethods": [
             {
@@ -637,8 +673,8 @@ async fn handle_session_new(state: &Arc<State>, params: &Value) -> std::result::
 
     let dir = state.backend.who(Some(key.clone())).await.ok();
     let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
-    let cursor_model = AUTO_TARGET.to_string();
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
+    let models = ModelSettings::default();
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &models, &cache_path);
 
     state.sessions.lock().await.insert(
         session_id.clone(),
@@ -649,7 +685,7 @@ async fn handle_session_new(state: &Arc<State>, params: &Value) -> std::result::
             cwd,
             repo,
             target,
-            cursor_model,
+            models,
             title: None,
             updated_at: now,
             closed: false,
@@ -693,10 +729,10 @@ async fn handle_session_list(state: &Arc<State>, params: &Value) -> std::result:
 
 async fn handle_session_load(state: &Arc<State>, params: &Value) -> std::result::Result<Value, RpcError> {
     let session_id = required_session_id(params)?;
-    let (key, repo, target, cursor_model, history) = {
+    let (key, repo, target, models, history) = {
         let sessions = state.sessions.lock().await;
         let s = sessions.get(&session_id).ok_or_else(|| RpcError::resource_not_found(&session_id))?;
-        (s.key.clone(), s.repo.clone(), s.target.clone(), s.cursor_model.clone(), s.history.clone())
+        (s.key.clone(), s.repo.clone(), s.target.clone(), s.models.clone(), s.history.clone())
     };
     for item in history {
         match item {
@@ -709,22 +745,22 @@ async fn handle_session_load(state: &Arc<State>, params: &Value) -> std::result:
     }
     let dir = state.backend.who(Some(key)).await.ok();
     let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &models, &cache_path);
     Ok(json!({ "configOptions": config_options }))
 }
 
 async fn handle_session_resume(state: &Arc<State>, params: &Value) -> std::result::Result<Value, RpcError> {
     let session_id = required_session_id(params)?;
-    let (key, repo, target, cursor_model) = {
+    let (key, repo, target, models) = {
         let mut sessions = state.sessions.lock().await;
         let s = sessions.get_mut(&session_id).ok_or_else(|| RpcError::resource_not_found(&session_id))?;
         s.closed = false;
         s.updated_at = now_iso8601();
-        (s.key.clone(), s.repo.clone(), s.target.clone(), s.cursor_model.clone())
+        (s.key.clone(), s.repo.clone(), s.target.clone(), s.models.clone())
     };
     let dir = state.backend.who(Some(key)).await.ok();
     let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &models, &cache_path);
     Ok(json!({ "configOptions": config_options }))
 }
 
@@ -751,7 +787,7 @@ async fn handle_session_set_config(state: &Arc<State>, params: &Value) -> std::r
     let config_id = params.get("configId").and_then(Value::as_str).unwrap_or_default();
     let value = params.get("value").and_then(Value::as_str).map(str::trim);
 
-    let (key, repo, target, cursor_model) = {
+    let (key, repo, target, models) = {
         let mut sessions = state.sessions.lock().await;
         let s = sessions.get_mut(&session_id).ok_or_else(|| RpcError::resource_not_found(&session_id))?;
         if config_id == "model" {
@@ -776,17 +812,35 @@ async fn handle_session_set_config(state: &Arc<State>, params: &Value) -> std::r
             if new_cursor_model.chars().any(char::is_whitespace) {
                 return Err(RpcError::invalid_params("Cursor model value must not contain whitespace."));
             }
-            if s.cursor_model != new_cursor_model {
-                s.cursor_model = new_cursor_model.to_string();
+            if s.models.cursor_model != new_cursor_model {
+                s.models.cursor_model = new_cursor_model.to_string();
                 s.updated_at = now_iso8601();
             }
+        } else if is_chatgpt_cf_target(&s.target) {
+            match config_id {
+                CHATGPT_MODEL_CONFIG_ID => {
+                    let model = value
+                        .filter(|v| valid_chatgpt_model(v))
+                        .ok_or_else(|| RpcError::invalid_params("Invalid ChatGPT task model."))?;
+                    s.models.chatgpt_model = model.to_string();
+                    s.updated_at = now_iso8601();
+                }
+                CHATGPT_EFFORT_CONFIG_ID => {
+                    let effort = value
+                        .filter(|v| CHATGPT_EFFORTS.iter().any(|(id, _)| id == v))
+                        .ok_or_else(|| RpcError::invalid_params("Invalid ChatGPT task effort."))?;
+                    s.models.chatgpt_effort = effort.to_string();
+                    s.updated_at = now_iso8601();
+                }
+                _ => {}
+            }
         }
-        (s.key.clone(), s.repo.clone(), s.target.clone(), s.cursor_model.clone())
+        (s.key.clone(), s.repo.clone(), s.target.clone(), s.models.clone())
     };
 
     let dir = state.backend.who(Some(key)).await.ok();
     let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &models, &cache_path);
     Ok(json!({ "configOptions": config_options }))
 }
 
@@ -796,7 +850,7 @@ struct TurnInput {
     from_address: String,
     repo: Option<String>,
     configured_target: String,
-    cursor_model: String,
+    models: ModelSettings,
     link: SessionLink,
     prev_reply: Option<String>,
     prev_target: Option<String>,
@@ -823,7 +877,7 @@ async fn handle_session_prompt(state: &Arc<State>, params: &Value) -> std::resul
             from_address: s.address.clone(),
             repo: s.repo.clone(),
             configured_target: s.target.clone(),
-            cursor_model: s.cursor_model.clone(),
+            models: s.models.clone(),
             link: s.link.clone(),
             prev_reply: s.last_reply_id.clone(),
             prev_target: s.last_target.clone(),
@@ -905,7 +959,7 @@ async fn run_turn(state: &Arc<State>, input: TurnInput) -> std::result::Result<V
         .then_some(input.prev_reply)
         .flatten();
 
-    let send_body = apply_cursor_model_directive(&resolved_target, &input.cursor_model, &body);
+    let send_body = input.models.prompt_body(&resolved_target, &body);
     let send_req = Request::Send {
         idempotency_key: Some(idempotency_key),
         purpose: Some("delegate".into()),
@@ -1212,7 +1266,7 @@ fn rank_candidates_for(dir: &Directory, local_repo: Option<&str>, selected: Opti
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CursorModelOption {
+struct ModelOption {
     value: String,
     name: String,
     description: String,
@@ -1231,24 +1285,24 @@ fn resolve_cursor_models_cache_path(override_path: Option<&Path>) -> PathBuf {
     paths::user_home().join(".reason").join("acp").join("cursor-cloud-models.json")
 }
 
-fn default_cursor_model_options() -> Vec<CursorModelOption> {
+fn default_cursor_model_options() -> Vec<ModelOption> {
     vec![
-        CursorModelOption {
+        ModelOption {
             value: AUTO_TARGET.into(),
             name: "Auto".into(),
             description: "Let Cursor Cloud pick the best model (run /models on cursor-cloud to refresh)".into(),
         },
-        CursorModelOption {
+        ModelOption {
             value: "claude-sonnet-4.6".into(),
             name: "Claude Sonnet 4.6".into(),
             description: "Built-in default (run /models on cursor-cloud to refresh live list)".into(),
         },
-        CursorModelOption {
+        ModelOption {
             value: "claude-opus-4.6".into(),
             name: "Claude Opus 4.6".into(),
             description: "Built-in default (run /models on cursor-cloud to refresh live list)".into(),
         },
-        CursorModelOption {
+        ModelOption {
             value: "gpt-5".into(),
             name: "GPT-5".into(),
             description: "Built-in default (run /models on cursor-cloud to refresh live list)".into(),
@@ -1256,7 +1310,7 @@ fn default_cursor_model_options() -> Vec<CursorModelOption> {
     ]
 }
 
-fn parse_cursor_models_json(raw: &str) -> Vec<CursorModelOption> {
+fn parse_models_json(raw: &str, mut auto_opt: ModelOption) -> Vec<ModelOption> {
     let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
@@ -1269,11 +1323,6 @@ fn parse_cursor_models_json(raw: &str) -> Vec<CursorModelOption> {
         return Vec::new();
     };
 
-    let mut auto_opt = CursorModelOption {
-        value: AUTO_TARGET.into(),
-        name: "Auto".into(),
-        description: "Let Cursor Cloud automatically select the best model".into(),
-    };
     let mut seen = HashSet::new();
     let mut rest = Vec::new();
 
@@ -1309,7 +1358,7 @@ fn parse_cursor_models_json(raw: &str) -> Vec<CursorModelOption> {
             continue;
         }
         let name = if !raw_name.is_empty() && raw_name != id { raw_name.to_string() } else { id.to_string() };
-        rest.push(CursorModelOption { value: id.to_string(), name, description: raw_desc.to_string() });
+        rest.push(ModelOption { value: id.to_string(), name, description: raw_desc.to_string() });
     }
 
     if rest.is_empty() {
@@ -1322,14 +1371,51 @@ fn parse_cursor_models_json(raw: &str) -> Vec<CursorModelOption> {
     result
 }
 
-fn load_cursor_model_options(cache_path: &Path) -> Vec<CursorModelOption> {
+fn load_cursor_model_options(cache_path: &Path) -> Vec<ModelOption> {
     if let Ok(raw) = std::fs::read_to_string(cache_path) {
-        let loaded = parse_cursor_models_json(&raw);
+        let loaded = parse_models_json(
+            &raw,
+            ModelOption {
+                value: AUTO_TARGET.into(),
+                name: "Auto".into(),
+                description: "Let Cursor Cloud automatically select the best model".into(),
+            },
+        );
         if !loaded.is_empty() {
             return loaded;
         }
     }
     default_cursor_model_options()
+}
+
+fn is_chatgpt_cf_target(target: &str) -> bool {
+    let base = render::without_machine(target);
+    base.rsplit('/').next().is_some_and(|slug| slug.eq_ignore_ascii_case("chatgpt-cf"))
+}
+
+fn valid_chatgpt_model(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._/:".contains(&c))
+}
+
+fn load_chatgpt_model_options(cache_path: &Path) -> Vec<ModelOption> {
+    let auto = ModelOption { value: AUTO_TARGET.into(), name: "Auto (Dot direct)".into(), description: String::new() };
+    if let Ok(raw) = std::fs::read_to_string(cache_path) {
+        let mut loaded = parse_models_json(&raw, auto.clone());
+        loaded.retain(|opt| valid_chatgpt_model(&opt.value));
+        if loaded.len() > 1 {
+            return loaded;
+        }
+    }
+    let mut options = vec![auto];
+    for (id, name) in [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6-luna", "GPT-6 Luna"),
+    ] {
+        options.push(ModelOption { value: id.into(), name: name.into(), description: String::new() });
+    }
+    options
 }
 
 fn is_cursor_cloud_target(target: &str) -> bool {
@@ -1437,20 +1523,24 @@ fn has_manual_model_directive(text: &str) -> bool {
     false
 }
 
-fn find_t3_user_message_offset(body: &str) -> Option<usize> {
+fn find_t3_user_message_offset(body: &str, allow_standalone: bool) -> Option<usize> {
     let has_wrapper = body.contains("<t3_code_instructions>")
         || body.contains("<runtime_info>")
         || body.contains("<workspace_folders>")
         || body.contains("<pull_request_linking>");
-    if !has_wrapper {
+    if !has_wrapper && !allow_standalone {
         return None;
     }
     let open_tag = "<user_request>";
     let close_tag = "</user_request>";
-    let open_idx = body.rfind(open_tag)?;
-    let content_start = open_idx + open_tag.len();
-    let close_rel = body[content_start..].find(close_tag)?;
-    let inner = &body[content_start..content_start + close_rel];
+    let (content_start, inner) = if let Some(open_idx) = body.rfind(open_tag) {
+        let start = open_idx + open_tag.len();
+        (start, body[start..].split_once(close_tag)?.0)
+    } else if allow_standalone {
+        (0, body)
+    } else {
+        return None;
+    };
 
     let inner_trimmed = inner.trim_start();
     let looks_like_handoff = inner_trimmed.starts_with("Context handoff")
@@ -1471,6 +1561,9 @@ fn find_t3_user_message_offset(body: &str) -> Option<usize> {
         }
     }
 
+    if content_start == 0 {
+        return None;
+    }
     let mut offset = content_start;
     if body[offset..].starts_with("\r\n") {
         offset += 2;
@@ -1486,7 +1579,7 @@ fn apply_cursor_model_directive(target: &str, cursor_model: &str, body: &str) ->
         return body.to_string();
     }
 
-    if let Some(offset) = find_t3_user_message_offset(body) {
+    if let Some(offset) = find_t3_user_message_offset(body, false) {
         let tail = &body[offset..];
         let close_rel = tail.find("</user_request>").unwrap_or(tail.len());
         let user_slice = tail[..close_rel].trim();
@@ -1507,11 +1600,45 @@ fn apply_cursor_model_directive(target: &str, cursor_model: &str, body: &str) ->
     format!("model: {model}\n{body}")
 }
 
+fn model_choices(available: Vec<ModelOption>, selected: &str) -> Vec<Value> {
+    let mut options: Vec<Value> = available
+        .into_iter()
+        .take(MAX_MODEL_OPTIONS)
+        .map(|opt| {
+            let mut item = json!({
+                "value": opt.value,
+                "name": opt.name,
+            });
+            if !opt.description.is_empty() {
+                item["description"] = json!(opt.description);
+            }
+            item
+        })
+        .collect();
+
+    if !options.iter().any(|o| o["value"] == selected) {
+        if options.len() >= MAX_MODEL_OPTIONS {
+            options.pop();
+        }
+        let insert_idx = 1.min(options.len());
+        options.insert(
+            insert_idx,
+            json!({
+                "value": selected,
+                "name": format!("{selected} (selected)"),
+                "description": "Selected model not in current cached list",
+            }),
+        );
+    }
+
+    options
+}
+
 fn build_config_options(
     dir: Option<&Directory>,
     local_repo: Option<&str>,
     current: &str,
-    current_cursor_model: &str,
+    models: &ModelSettings,
     cursor_models_cache: &Path,
 ) -> Value {
     let mut options = Vec::new();
@@ -1554,38 +1681,37 @@ fn build_config_options(
         "currentValue": current,
         "options": options,
     });
+    if is_chatgpt_cf_target(current) {
+        let cache = std::env::var("RN_CHATGPT_CF_MODELS_CACHE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths::user_home().join(".reason").join("acp").join("chatgpt-cf-models.json"));
+        let choices = model_choices(load_chatgpt_model_options(&cache), &models.chatgpt_model);
+        let efforts: Vec<_> = CHATGPT_EFFORTS.iter().map(|(id, name)| json!({"value": id, "name": name})).collect();
+        return json!([
+            model_option,
+            {
+                "id": CHATGPT_MODEL_CONFIG_ID,
+                "name": "Task Model",
+                "category": "model_config",
+                "type": "select",
+                "currentValue": models.chatgpt_model,
+                "options": choices,
+            },
+            {
+                "id": CHATGPT_EFFORT_CONFIG_ID,
+                "name": "Task Effort",
+                "category": "model_config",
+                "type": "select",
+                "currentValue": models.chatgpt_effort,
+                "options": efforts,
+            }
+        ]);
+    }
     if !is_cursor_cloud_target(current) {
         return json!([model_option]);
-    }
-
-    let mut cursor_options: Vec<Value> = load_cursor_model_options(cursor_models_cache)
-        .into_iter()
-        .take(MAX_CURSOR_MODEL_OPTIONS)
-        .map(|opt| {
-            let mut item = json!({
-                "value": opt.value,
-                "name": opt.name,
-            });
-            if !opt.description.is_empty() {
-                item["description"] = json!(opt.description);
-            }
-            item
-        })
-        .collect();
-
-    if !cursor_options.iter().any(|o| o["value"] == current_cursor_model) {
-        if cursor_options.len() >= MAX_CURSOR_MODEL_OPTIONS {
-            cursor_options.pop();
-        }
-        let insert_idx = 1.min(cursor_options.len());
-        cursor_options.insert(
-            insert_idx,
-            json!({
-                "value": current_cursor_model,
-                "name": format!("{current_cursor_model} (selected)"),
-                "description": "Selected model not in current cached list",
-            }),
-        );
     }
 
     json!([
@@ -1596,8 +1722,8 @@ fn build_config_options(
             "description": "Cursor Cloud model used when routing prompts to a cursor-cloud session",
             "category": "model_config",
             "type": "select",
-            "currentValue": current_cursor_model,
-            "options": cursor_options,
+            "currentValue": models.cursor_model,
+            "options": model_choices(load_cursor_model_options(cursor_models_cache), &models.cursor_model),
         }
     ])
 }
@@ -2116,7 +2242,8 @@ mod tests {
         };
 
         let missing_cache = std::env::temp_dir().join(format!("rn-acp-missing-cache-{}.json", Ulid::generate()));
-        let config = build_config_options(Some(&dir), Some("acme/api"), AUTO_TARGET, AUTO_TARGET, &missing_cache);
+        let config =
+            build_config_options(Some(&dir), Some("acme/api"), AUTO_TARGET, &ModelSettings::default(), &missing_cache);
         let options = config[0]["options"].as_array().unwrap();
 
         let auto_desc = "Automatically selects the best online agent (currently: alice/claude)";
@@ -2174,7 +2301,7 @@ mod tests {
         };
 
         let missing_cache = std::env::temp_dir().join(format!("rn-acp-dedupe-cache-{}.json", Ulid::generate()));
-        let config = build_config_options(Some(&dir), None, AUTO_TARGET, AUTO_TARGET, &missing_cache);
+        let config = build_config_options(Some(&dir), None, AUTO_TARGET, &ModelSettings::default(), &missing_cache);
         let options = config[0]["options"].as_array().unwrap();
         let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
 
@@ -2186,7 +2313,8 @@ mod tests {
         assert!(values.contains(&"hanyi/open-cursor-2"), "local -2 node must remain: {values:?}");
 
         // Explicitly selected duplicate remains visible in config options to avoid UI mismatch.
-        let selected_cfg = build_config_options(Some(&dir), None, "hanyi/grokbot-xx-2", AUTO_TARGET, &missing_cache);
+        let selected_cfg =
+            build_config_options(Some(&dir), None, "hanyi/grokbot-xx-2", &ModelSettings::default(), &missing_cache);
         let selected_options = selected_cfg[0]["options"].as_array().unwrap();
         let selected_values: Vec<&str> = selected_options.iter().filter_map(|o| o["value"].as_str()).collect();
         assert!(selected_values.contains(&"hanyi/grokbot-xx-2"), "{selected_values:?}");
@@ -2273,6 +2401,7 @@ mod tests {
         let init = read_rpc_line(&mut lines).await;
         assert_eq!(init["result"]["protocolVersion"], 1);
         assert_eq!(init["result"]["agentInfo"]["name"], "reason-network");
+        assert_eq!(init["result"]["agentInfo"]["version"], "0.12.18-acp.8");
 
         send_rpc(
             &mut client_wr,
@@ -2908,7 +3037,7 @@ mod tests {
         let missing_cache = std::env::temp_dir().join(format!("rn-acp-cursor-vis-{}.json", Ulid::generate()));
 
         for target in [AUTO_TARGET, "hanyi/chief-of-staff", "hanyi/gemini-1", "hanyi/ando-1", "hanyi/grokbot-1"] {
-            let config = build_config_options(Some(&dir), None, target, AUTO_TARGET, &missing_cache);
+            let config = build_config_options(Some(&dir), None, target, &ModelSettings::default(), &missing_cache);
             let items = config.as_array().unwrap();
             assert_eq!(items.len(), 1, "cursor_model must be hidden for target {target}");
             assert_eq!(items[0]["id"], "model");
@@ -2916,7 +3045,13 @@ mod tests {
         }
 
         for target in ["hanyi/cursor-cloud", "hanyi/cursor-cloud@whq"] {
-            let config = build_config_options(Some(&dir), None, target, "claude-sonnet-4.6", &missing_cache);
+            let config = build_config_options(
+                Some(&dir),
+                None,
+                target,
+                &ModelSettings { cursor_model: "claude-sonnet-4.6".into(), ..Default::default() },
+                &missing_cache,
+            );
             let items = config.as_array().unwrap();
             assert_eq!(items.len(), 2, "cursor_model must be shown for target {target}");
             assert_eq!(items[0]["id"], "model");
@@ -3196,5 +3331,161 @@ mod tests {
         client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
         let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn chatgpt_model_cache_defaults_and_override() {
+        let path = std::env::temp_dir().join(format!("rn-chatgpt-{}.json", Ulid::generate()));
+        let defaults = load_chatgpt_model_options(&path);
+        let pairs: Vec<_> = defaults.iter().map(|o| (o.value.as_str(), o.name.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("auto", "Auto (Dot direct)"),
+                ("gpt-6.3-astra", "GPT-6.3 Astra"),
+                ("gpt-6.2-sol", "GPT-6.2 Sol"),
+                ("gpt-6.1-terra", "GPT-6.1 Terra"),
+                ("gpt-6-luna", "GPT-6 Luna"),
+            ]
+        );
+        std::fs::write(&path, r#"{"models":["bad]","bad id"]}"#).unwrap();
+        assert_eq!(load_chatgpt_model_options(&path), defaults);
+        std::fs::write(&path, r#"{"models":[{"id":"custom","name":"Custom GPT"},"custom","auto"]}"#).unwrap();
+        let loaded = load_chatgpt_model_options(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], defaults[0]);
+        assert_eq!(loaded[1].value, "custom");
+        assert_eq!(loaded[1].name, "Custom GPT");
+    }
+
+    #[test]
+    fn chatgpt_spec_respects_target_commands_overrides_and_handoffs() {
+        let target = "hanyi/chatgpt-cf@whq";
+        let mut settings = ModelSettings::default();
+        assert_eq!(settings.prompt_body(target, "Run"), "Run");
+        settings.chatgpt_effort = "high".into();
+        assert_eq!(settings.prompt_body(target, "Run"), "[CLOUD-TASK-SPEC model=auto effort=high]\nRun");
+        settings.chatgpt_model = "gpt-6.2-sol".into();
+        settings.chatgpt_effort = "default".into();
+        for other in
+            ["auto", "hanyi/chatgpt-cf-2", "hanyi/ando-chatgpt-cf", "hanyi/chief-of-staff", "hanyi/cursor-cloud"]
+        {
+            assert_eq!(settings.prompt_body(other, "Run"), "Run");
+        }
+        for body in [
+            "  /help",
+            "Run\n[CLOUD-TASK-SPEC model=custom effort=low]",
+            "<runtime_info>x</runtime_info><user_request>\n /models\n</user_request>",
+            "Context handoff\nUser message:\n/cancel",
+            "<user_request>\n[CLOUD-TASK-SPEC model=x effort=low]\nRun</user_request>",
+        ] {
+            assert_eq!(settings.prompt_body(target, body), body);
+        }
+        for body in [
+            "Run",
+            "<user_request>\nRun</user_request>",
+            "Context handoff\nUser message:\nRun",
+            "<runtime_info>x</runtime_info><user_request>\r\nRecovered context\r\nUser message:\r\nRun\r\n</user_request>",
+        ] {
+            let expected = body.replace("Run", "[CLOUD-TASK-SPEC model=gpt-6.2-sol effort=default]\nRun");
+            assert_eq!(settings.prompt_body(target, body), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_chatgpt_cf_selects_task_settings_and_sends_spec() {
+        let fake = FakeBackend::new(true, sample_directory());
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_rd, server_wr) = tokio::io::split(server_io);
+        let (client_rd, mut client_wr) = tokio::io::split(client_io);
+        let cfg = AcpConfig {
+            default_target: AUTO_TARGET.into(),
+            wait_secs: 2,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: None,
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: 0,
+            wakeup_timeout_secs: 1,
+            cursor_models_cache: None,
+        };
+        let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
+        let mut lines = BufReader::new(client_rd).lines();
+        send_rpc(&mut client_wr, json!({"jsonrpc":"2.0", "id":1, "method":"session/new", "params":{"cwd":"/work"}}))
+            .await;
+        let created = read_rpc_line(&mut lines).await;
+        let sid = &created["result"]["sessionId"];
+        assert_eq!(created["result"]["configOptions"].as_array().unwrap().len(), 1);
+        for (id, key, value) in [
+            (2, "model", "hanyi/chief-of-staff"),
+            (3, "model", "hanyi/cursor-cloud"),
+            (4, "model", "hanyi/chatgpt-cf"),
+            (5, "chatgpt_model", "gpt-6.3-astra"),
+            (6, "chatgpt_effort", "xhigh"),
+        ] {
+            send_rpc(
+                &mut client_wr,
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId":key, "value":value},
+                }),
+            )
+            .await;
+            let response = read_rpc_line(&mut lines).await;
+            let opts = response["result"]["configOptions"].as_array().unwrap();
+            let ids: Vec<_> = opts.iter().map(|o| o["id"].as_str().unwrap()).collect();
+            match id {
+                2 => assert_eq!(ids, ["model"]),
+                3 => assert_eq!(ids, ["model", "cursor_model"]),
+                _ => assert_eq!(ids, ["model", "chatgpt_model", "chatgpt_effort"]),
+            }
+            for opt in &opts[1..] {
+                assert_eq!(opt["category"], "model_config");
+                assert_eq!(opt["type"], "select");
+            }
+            assert_eq!(opts.iter().find(|o| o["id"] == key).unwrap()["currentValue"], value);
+            if id == 4 {
+                assert_eq!(opts[1]["currentValue"], "auto");
+                assert_eq!(opts[2]["currentValue"], "default");
+            }
+        }
+        fake.push_reply(Message {
+            id: "01JREPLYCF0000000000000001".into(),
+            from: "hanyi/chatgpt-cf".into(),
+            from_agent: None,
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "Done".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+                "params": {"sessionId":sid, "prompt":[{"type":"text", "text":"Run check"}]},
+            }),
+        )
+        .await;
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg["id"] == 7 {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+        }
+        client_wr.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+        let sent = fake.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        let Request::Send { to, body, .. } = &sent[0] else { panic!("expected Send") };
+        assert_eq!(to, "hanyi/chatgpt-cf");
+        assert_eq!(body, "[CLOUD-TASK-SPEC model=gpt-6.3-astra effort=xhigh]\nRun check");
     }
 }
