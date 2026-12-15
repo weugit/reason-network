@@ -8,8 +8,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
@@ -28,6 +29,9 @@ use ulid::Ulid;
 const PROTOCOL_VERSION: u64 = 1;
 const AUTH_METHOD_ID: &str = "reason-network-setup";
 const AUTO_TARGET: &str = "auto";
+const CURSOR_MODEL_CONFIG_ID: &str = "cursor_model";
+const CURSOR_MODELS_CACHE_ENV: &str = "RN_CURSOR_MODELS_CACHE";
+const MAX_CURSOR_MODEL_OPTIONS: usize = 64;
 const DEFAULT_WAIT_SECS: u64 = 300;
 const INBOX_CHUNK_SECS: u64 = 15;
 const DEFAULT_WAKEUP_COOLDOWN_SECS: u64 = 60;
@@ -60,6 +64,7 @@ pub struct AcpConfig {
     pub wakeup_targets: Vec<String>,
     pub wakeup_cooldown_secs: u64,
     pub wakeup_timeout_secs: u64,
+    pub cursor_models_cache: Option<PathBuf>,
 }
 
 impl AcpConfig {
@@ -96,6 +101,7 @@ impl AcpConfig {
             wakeup_targets,
             wakeup_cooldown_secs,
             wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+            cursor_models_cache: None,
         }
     }
 }
@@ -283,6 +289,7 @@ struct AcpSession {
     cwd: String,
     repo: Option<String>,
     target: String,
+    cursor_model: String,
     title: Option<String>,
     updated_at: String,
     closed: bool,
@@ -629,7 +636,9 @@ async fn handle_session_new(state: &Arc<State>, params: &Value) -> std::result::
         .map_err(|err| RpcError::internal(format!("Failed to register ACP session: {err:#}")))?;
 
     let dir = state.backend.who(Some(key.clone())).await.ok();
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target);
+    let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
+    let cursor_model = AUTO_TARGET.to_string();
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
 
     state.sessions.lock().await.insert(
         session_id.clone(),
@@ -640,6 +649,7 @@ async fn handle_session_new(state: &Arc<State>, params: &Value) -> std::result::
             cwd,
             repo,
             target,
+            cursor_model,
             title: None,
             updated_at: now,
             closed: false,
@@ -683,10 +693,10 @@ async fn handle_session_list(state: &Arc<State>, params: &Value) -> std::result:
 
 async fn handle_session_load(state: &Arc<State>, params: &Value) -> std::result::Result<Value, RpcError> {
     let session_id = required_session_id(params)?;
-    let (key, repo, target, history) = {
+    let (key, repo, target, cursor_model, history) = {
         let sessions = state.sessions.lock().await;
         let s = sessions.get(&session_id).ok_or_else(|| RpcError::resource_not_found(&session_id))?;
-        (s.key.clone(), s.repo.clone(), s.target.clone(), s.history.clone())
+        (s.key.clone(), s.repo.clone(), s.target.clone(), s.cursor_model.clone(), s.history.clone())
     };
     for item in history {
         match item {
@@ -698,21 +708,23 @@ async fn handle_session_load(state: &Arc<State>, params: &Value) -> std::result:
         }
     }
     let dir = state.backend.who(Some(key)).await.ok();
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target);
+    let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
     Ok(json!({ "configOptions": config_options }))
 }
 
 async fn handle_session_resume(state: &Arc<State>, params: &Value) -> std::result::Result<Value, RpcError> {
     let session_id = required_session_id(params)?;
-    let (key, repo, target) = {
+    let (key, repo, target, cursor_model) = {
         let mut sessions = state.sessions.lock().await;
         let s = sessions.get_mut(&session_id).ok_or_else(|| RpcError::resource_not_found(&session_id))?;
         s.closed = false;
         s.updated_at = now_iso8601();
-        (s.key.clone(), s.repo.clone(), s.target.clone())
+        (s.key.clone(), s.repo.clone(), s.target.clone(), s.cursor_model.clone())
     };
     let dir = state.backend.who(Some(key)).await.ok();
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target);
+    let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
     Ok(json!({ "configOptions": config_options }))
 }
 
@@ -739,7 +751,7 @@ async fn handle_session_set_config(state: &Arc<State>, params: &Value) -> std::r
     let config_id = params.get("configId").and_then(Value::as_str).unwrap_or_default();
     let value = params.get("value").and_then(Value::as_str).map(str::trim);
 
-    let (key, repo, target) = {
+    let (key, repo, target, cursor_model) = {
         let mut sessions = state.sessions.lock().await;
         let s = sessions.get_mut(&session_id).ok_or_else(|| RpcError::resource_not_found(&session_id))?;
         if config_id == "model" {
@@ -757,12 +769,24 @@ async fn handle_session_set_config(state: &Arc<State>, params: &Value) -> std::r
                 s.last_target = None;
                 s.updated_at = now_iso8601();
             }
+        } else if config_id == CURSOR_MODEL_CONFIG_ID {
+            let new_cursor_model = value
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| RpcError::invalid_params("Cursor model value must be a non-empty string."))?;
+            if new_cursor_model.chars().any(char::is_whitespace) {
+                return Err(RpcError::invalid_params("Cursor model value must not contain whitespace."));
+            }
+            if s.cursor_model != new_cursor_model {
+                s.cursor_model = new_cursor_model.to_string();
+                s.updated_at = now_iso8601();
+            }
         }
-        (s.key.clone(), s.repo.clone(), s.target.clone())
+        (s.key.clone(), s.repo.clone(), s.target.clone(), s.cursor_model.clone())
     };
 
     let dir = state.backend.who(Some(key)).await.ok();
-    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target);
+    let cache_path = resolve_cursor_models_cache_path(state.config.cursor_models_cache.as_deref());
+    let config_options = build_config_options(dir.as_ref(), repo.as_deref(), &target, &cursor_model, &cache_path);
     Ok(json!({ "configOptions": config_options }))
 }
 
@@ -772,6 +796,7 @@ struct TurnInput {
     from_address: String,
     repo: Option<String>,
     configured_target: String,
+    cursor_model: String,
     link: SessionLink,
     prev_reply: Option<String>,
     prev_target: Option<String>,
@@ -798,6 +823,7 @@ async fn handle_session_prompt(state: &Arc<State>, params: &Value) -> std::resul
             from_address: s.address.clone(),
             repo: s.repo.clone(),
             configured_target: s.target.clone(),
+            cursor_model: s.cursor_model.clone(),
             link: s.link.clone(),
             prev_reply: s.last_reply_id.clone(),
             prev_target: s.last_target.clone(),
@@ -879,12 +905,13 @@ async fn run_turn(state: &Arc<State>, input: TurnInput) -> std::result::Result<V
         .then_some(input.prev_reply)
         .flatten();
 
+    let send_body = apply_cursor_model_directive(&resolved_target, &input.cursor_model, &body);
     let send_req = Request::Send {
         idempotency_key: Some(idempotency_key),
         purpose: Some("delegate".into()),
         from: input.key.clone(),
         to: resolved_target.clone(),
-        body: body.clone(),
+        body: send_body,
         reply_to,
         wake: true,
         notify: false,
@@ -1112,7 +1139,309 @@ fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOptio
     entries.into_iter().map(|(_, _, _, opt)| opt).collect()
 }
 
-fn build_config_options(dir: Option<&Directory>, local_repo: Option<&str>, current: &str) -> Value {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CursorModelOption {
+    value: String,
+    name: String,
+    description: String,
+}
+
+fn resolve_cursor_models_cache_path(override_path: Option<&Path>) -> PathBuf {
+    if let Some(path) = override_path {
+        return path.to_path_buf();
+    }
+    if let Ok(raw) = std::env::var(CURSOR_MODELS_CACHE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    paths::user_home().join(".reason").join("acp").join("cursor-cloud-models.json")
+}
+
+fn default_cursor_model_options() -> Vec<CursorModelOption> {
+    vec![
+        CursorModelOption {
+            value: AUTO_TARGET.into(),
+            name: "Auto".into(),
+            description: "Let Cursor Cloud pick the best model (run /models on cursor-cloud to refresh)".into(),
+        },
+        CursorModelOption {
+            value: "claude-sonnet-4.6".into(),
+            name: "Claude Sonnet 4.6".into(),
+            description: "Built-in default (run /models on cursor-cloud to refresh live list)".into(),
+        },
+        CursorModelOption {
+            value: "claude-opus-4.6".into(),
+            name: "Claude Opus 4.6".into(),
+            description: "Built-in default (run /models on cursor-cloud to refresh live list)".into(),
+        },
+        CursorModelOption {
+            value: "gpt-5".into(),
+            name: "GPT-5".into(),
+            description: "Built-in default (run /models on cursor-cloud to refresh live list)".into(),
+        },
+    ]
+}
+
+fn parse_cursor_models_json(raw: &str) -> Vec<CursorModelOption> {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let list = parsed
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| parsed.get("data").and_then(Value::as_array))
+        .or_else(|| parsed.as_array());
+    let Some(items) = list else {
+        return Vec::new();
+    };
+
+    let mut auto_opt = CursorModelOption {
+        value: AUTO_TARGET.into(),
+        name: "Auto".into(),
+        description: "Let Cursor Cloud automatically select the best model".into(),
+    };
+    let mut seen = HashSet::new();
+    let mut rest = Vec::new();
+
+    for item in items {
+        let (id, raw_name, raw_desc) = match item {
+            Value::String(s) => (s.trim(), "", ""),
+            Value::Object(map) => {
+                let id = map
+                    .get("id")
+                    .or_else(|| map.get("value"))
+                    .or_else(|| map.get("name"))
+                    .and_then(Value::as_str)
+                    .map_or("", str::trim);
+                let name = map.get("name").and_then(Value::as_str).map_or("", str::trim);
+                let desc = map.get("description").and_then(Value::as_str).map_or("", str::trim);
+                (id, name, desc)
+            }
+            _ => continue,
+        };
+        if id.is_empty() {
+            continue;
+        }
+        if id.eq_ignore_ascii_case(AUTO_TARGET) {
+            if !raw_name.is_empty() && !raw_name.eq_ignore_ascii_case(AUTO_TARGET) {
+                auto_opt.name = raw_name.to_string();
+            }
+            if !raw_desc.is_empty() {
+                auto_opt.description = raw_desc.to_string();
+            }
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let name = if !raw_name.is_empty() && raw_name != id { raw_name.to_string() } else { id.to_string() };
+        rest.push(CursorModelOption { value: id.to_string(), name, description: raw_desc.to_string() });
+    }
+
+    if rest.is_empty() {
+        return Vec::new();
+    }
+
+    let mut result = Vec::with_capacity(rest.len() + 1);
+    result.push(auto_opt);
+    result.extend(rest);
+    result
+}
+
+fn load_cursor_model_options(cache_path: &Path) -> Vec<CursorModelOption> {
+    if let Ok(raw) = std::fs::read_to_string(cache_path) {
+        let loaded = parse_cursor_models_json(&raw);
+        if !loaded.is_empty() {
+            return loaded;
+        }
+    }
+    default_cursor_model_options()
+}
+
+fn is_cursor_cloud_target(target: &str) -> bool {
+    let base = render::without_machine(target);
+    let slug = base.rsplit('/').next().unwrap_or(base);
+    slug.to_ascii_lowercase().contains("cursor-cloud")
+}
+
+fn parse_directive_key(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+        idx += 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+    let key = &input[..idx];
+    let mut rest = input[idx..].trim_start_matches([' ', '\t']);
+    let sep_len = if rest.starts_with([':', '=']) {
+        1
+    } else if rest.starts_with('：') {
+        '：'.len_utf8()
+    } else {
+        return None;
+    };
+    rest = rest[sep_len..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        return None;
+    }
+    let after_val = if let Some(inner) = rest.strip_prefix('"') {
+        let end = inner.find('"')?;
+        &inner[end + 1..]
+    } else if let Some(inner) = rest.strip_prefix('\'') {
+        let end = inner.find('\'')?;
+        &inner[end + 1..]
+    } else {
+        let end = rest.find(|c: char| c.is_whitespace() || c == ',' || c == ';').unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        &rest[end..]
+    };
+    let next = after_val.trim_start_matches([' ', '\t', ',', ';']);
+    Some((key, next))
+}
+
+fn is_known_cursor_directive_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("repo")
+        || key.eq_ignore_ascii_case("repository")
+        || key.eq_ignore_ascii_case("branch")
+        || key.eq_ignore_ascii_case("ref")
+        || key.eq_ignore_ascii_case("model")
+}
+
+fn has_manual_model_directive(text: &str) -> bool {
+    let mut in_code_fence = false;
+    let mut remaining_lines = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            remaining_lines.push(line);
+            continue;
+        }
+        if !in_code_fence && !trimmed.is_empty() {
+            let mut cursor = trimmed;
+            let mut saw_model = false;
+            let mut matched_any = false;
+            while let Some((key, next)) = parse_directive_key(cursor) {
+                if !is_known_cursor_directive_key(key) {
+                    break;
+                }
+                matched_any = true;
+                if key.eq_ignore_ascii_case("model") {
+                    saw_model = true;
+                }
+                cursor = next;
+                if cursor.is_empty() {
+                    break;
+                }
+            }
+            if matched_any && cursor.is_empty() {
+                if saw_model {
+                    return true;
+                }
+                continue;
+            }
+        }
+        remaining_lines.push(line);
+    }
+
+    let joined = remaining_lines.join("\n");
+    let mut cursor = joined.trim_start();
+    while let Some((key, next)) = parse_directive_key(cursor) {
+        if !is_known_cursor_directive_key(key) {
+            break;
+        }
+        if key.eq_ignore_ascii_case("model") {
+            return true;
+        }
+        cursor = next.trim_start();
+    }
+    false
+}
+
+fn find_t3_user_message_offset(body: &str) -> Option<usize> {
+    let has_wrapper = body.contains("<t3_code_instructions>")
+        || body.contains("<runtime_info>")
+        || body.contains("<workspace_folders>")
+        || body.contains("<pull_request_linking>");
+    if !has_wrapper {
+        return None;
+    }
+    let open_tag = "<user_request>";
+    let close_tag = "</user_request>";
+    let open_idx = body.rfind(open_tag)?;
+    let content_start = open_idx + open_tag.len();
+    let close_rel = body[content_start..].find(close_tag)?;
+    let inner = &body[content_start..content_start + close_rel];
+
+    let inner_trimmed = inner.trim_start();
+    let looks_like_handoff = inner_trimmed.starts_with("Context handoff")
+        || inner_trimmed.starts_with("Provider context handoff.")
+        || inner_trimmed.starts_with("Recovered context");
+    if looks_like_handoff {
+        let mut best_marker_end = None;
+        for marker in ["\r\nUser message:\r\n", "\nUser message:\n", "\r\nUser message:\n", "\nUser message:\r\n"] {
+            if let Some(m_idx) = inner.rfind(marker) {
+                let end = content_start + m_idx + marker.len();
+                if best_marker_end.is_none_or(|prev| end > prev) {
+                    best_marker_end = Some(end);
+                }
+            }
+        }
+        if let Some(end) = best_marker_end {
+            return Some(end);
+        }
+    }
+
+    let mut offset = content_start;
+    if body[offset..].starts_with("\r\n") {
+        offset += 2;
+    } else if body[offset..].starts_with('\n') {
+        offset += 1;
+    }
+    Some(offset)
+}
+
+fn apply_cursor_model_directive(target: &str, cursor_model: &str, body: &str) -> String {
+    let model = cursor_model.trim();
+    if !is_cursor_cloud_target(target) || model.is_empty() || model.eq_ignore_ascii_case(AUTO_TARGET) {
+        return body.to_string();
+    }
+
+    if let Some(offset) = find_t3_user_message_offset(body) {
+        let tail = &body[offset..];
+        let close_rel = tail.find("</user_request>").unwrap_or(tail.len());
+        let user_slice = tail[..close_rel].trim();
+        if user_slice.is_empty() || user_slice.starts_with('/') || has_manual_model_directive(user_slice) {
+            return body.to_string();
+        }
+        let mut out = String::with_capacity(body.len() + model.len() + 8);
+        out.push_str(&body[..offset]);
+        let _ = writeln!(out, "model: {model}");
+        out.push_str(tail);
+        return out;
+    }
+
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('/') || has_manual_model_directive(trimmed) {
+        return body.to_string();
+    }
+    format!("model: {model}\n{body}")
+}
+
+fn build_config_options(
+    dir: Option<&Directory>,
+    local_repo: Option<&str>,
+    current: &str,
+    current_cursor_model: &str,
+    cursor_models_cache: &Path,
+) -> Value {
     let mut options = Vec::new();
     let candidates = dir.map(|d| rank_candidates(d, local_repo)).unwrap_or_default();
 
@@ -1143,6 +1472,36 @@ fn build_config_options(dir: Option<&Directory>, local_repo: Option<&str>, curre
         }));
     }
 
+    let mut cursor_options: Vec<Value> = load_cursor_model_options(cursor_models_cache)
+        .into_iter()
+        .take(MAX_CURSOR_MODEL_OPTIONS)
+        .map(|opt| {
+            let mut item = json!({
+                "value": opt.value,
+                "name": opt.name,
+            });
+            if !opt.description.is_empty() {
+                item["description"] = json!(opt.description);
+            }
+            item
+        })
+        .collect();
+
+    if !cursor_options.iter().any(|o| o["value"] == current_cursor_model) {
+        if cursor_options.len() >= MAX_CURSOR_MODEL_OPTIONS {
+            cursor_options.pop();
+        }
+        let insert_idx = 1.min(cursor_options.len());
+        cursor_options.insert(
+            insert_idx,
+            json!({
+                "value": current_cursor_model,
+                "name": format!("{current_cursor_model} (selected)"),
+                "description": "Selected model not in current cached list",
+            }),
+        );
+    }
+
     json!([
         {
             "id": "model",
@@ -1152,6 +1511,14 @@ fn build_config_options(dir: Option<&Directory>, local_repo: Option<&str>, curre
             "type": "select",
             "currentValue": current,
             "options": options,
+        },
+        {
+            "id": CURSOR_MODEL_CONFIG_ID,
+            "name": "Cursor Model",
+            "description": "Cursor Cloud model used when routing prompts to a cursor-cloud session",
+            "type": "select",
+            "currentValue": current_cursor_model,
+            "options": cursor_options,
         }
     ])
 }
@@ -1669,7 +2036,8 @@ mod tests {
             ],
         };
 
-        let config = build_config_options(Some(&dir), Some("acme/api"), AUTO_TARGET);
+        let missing_cache = std::env::temp_dir().join(format!("rn-acp-missing-cache-{}.json", Ulid::generate()));
+        let config = build_config_options(Some(&dir), Some("acme/api"), AUTO_TARGET, AUTO_TARGET, &missing_cache);
         let options = config[0]["options"].as_array().unwrap();
 
         let auto_desc = "Automatically selects the best online agent (currently: alice/claude)";
@@ -1752,6 +2120,7 @@ mod tests {
             wakeup_targets: Vec::new(),
             wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
             wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+            cursor_models_cache: None,
         };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
@@ -1871,6 +2240,7 @@ mod tests {
             wakeup_targets: Vec::new(),
             wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
             wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+            cursor_models_cache: None,
         };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
@@ -1919,6 +2289,7 @@ mod tests {
             wakeup_targets: Vec::new(),
             wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
             wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+            cursor_models_cache: None,
         };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake), cfg));
         let mut lines = BufReader::new(client_rd).lines();
@@ -1962,6 +2333,7 @@ mod tests {
             wakeup_targets: Vec::new(),
             wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
             wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+            cursor_models_cache: None,
         };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
@@ -2082,6 +2454,7 @@ mod tests {
             wakeup_targets: parse_wakeup_targets("hanyi/chatgpt-*"),
             wakeup_cooldown_secs: 60,
             wakeup_timeout_secs: 15,
+            cursor_models_cache: None,
         };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
         let mut lines = BufReader::new(client_rd).lines();
@@ -2243,6 +2616,7 @@ mod tests {
             wakeup_targets: Vec::new(),
             wakeup_cooldown_secs: 0,
             wakeup_timeout_secs: 5,
+            cursor_models_cache: None,
         };
         let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake), cfg));
         let mut lines = BufReader::new(client_rd).lines();
@@ -2280,5 +2654,339 @@ mod tests {
 
         client_wr.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn cursor_model_options_load_from_cache_and_fallback_when_missing() {
+        let missing = std::env::temp_dir().join(format!("rn-acp-cursor-missing-{}.json", Ulid::generate()));
+        let defaults = load_cursor_model_options(&missing);
+        assert!(defaults.len() >= 2);
+        assert_eq!(defaults[0].value, "auto");
+
+        let empty_path = std::env::temp_dir().join(format!("rn-acp-cursor-empty-{}.json", Ulid::generate()));
+        std::fs::write(&empty_path, r#"{"models": []}"#).unwrap();
+        let fallback = load_cursor_model_options(&empty_path);
+        assert_eq!(fallback[0].value, "auto");
+        assert_eq!(fallback.len(), defaults.len());
+        let _ = std::fs::remove_file(&empty_path);
+
+        let cache_path = std::env::temp_dir().join(format!("rn-acp-cursor-cache-{}.json", Ulid::generate()));
+        std::fs::write(
+            &cache_path,
+            r#"{
+                "version": 1,
+                "models": [
+                    { "id": "claude-sonnet-4.6", "name": "Claude Sonnet 4.6" },
+                    { "id": "auto", "name": "Cursor Auto" },
+                    { "id": "claude-sonnet-4.6", "name": "Duplicate" },
+                    "gpt-5.4"
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_cursor_model_options(&cache_path);
+        let ids: Vec<&str> = loaded.iter().map(|m| m.value.as_str()).collect();
+        assert_eq!(ids, vec!["auto", "claude-sonnet-4.6", "gpt-5.4"]);
+        assert_eq!(loaded[0].name, "Cursor Auto");
+        assert_eq!(loaded[1].name, "Claude Sonnet 4.6");
+        assert_eq!(loaded[2].name, "gpt-5.4");
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn cursor_model_directive_injection_respects_target_manual_override_slash_and_t3_envelope() {
+        assert_eq!(
+            apply_cursor_model_directive("hanyi/cursor-cloud", "claude-sonnet-4.6", "Fix build"),
+            "model: claude-sonnet-4.6\nFix build"
+        );
+        assert_eq!(
+            apply_cursor_model_directive("hanyi/cursor-cloud@PC", "gpt-5.4", "Fix build"),
+            "model: gpt-5.4\nFix build"
+        );
+        assert_eq!(apply_cursor_model_directive("hanyi/cursor-cloud", "auto", "Fix build"), "Fix build");
+        assert_eq!(apply_cursor_model_directive("hanyi/chatgpt-2", "claude-sonnet-4.6", "Fix build"), "Fix build");
+        assert_eq!(apply_cursor_model_directive("hanyi/cursor-cloud", "claude-sonnet-4.6", "/models"), "/models");
+        assert_eq!(
+            apply_cursor_model_directive("hanyi/cursor-cloud", "claude-sonnet-4.6", "model: gpt-5.4\nFix build"),
+            "model: gpt-5.4\nFix build"
+        );
+        assert_eq!(
+            apply_cursor_model_directive(
+                "hanyi/cursor-cloud",
+                "claude-sonnet-4.6",
+                "repo: weugit/reason-network model: grok-4.7 Fix build"
+            ),
+            "repo: weugit/reason-network model: grok-4.7 Fix build"
+        );
+        // `model:` inside fenced code block is not a directive and should still inject.
+        assert_eq!(
+            apply_cursor_model_directive(
+                "hanyi/cursor-cloud",
+                "claude-sonnet-4.6",
+                "Check yaml\n```yaml\nmodel: other\n```"
+            ),
+            "model: claude-sonnet-4.6\nCheck yaml\n```yaml\nmodel: other\n```"
+        );
+        // T3 Code XML wrapper injects inside <user_request> so cursor-cloud-bridge preserves it after unwrapping.
+        let t3_body = "<t3_code_instructions>Rules</t3_code_instructions>\n<user_request>\nFix bug\n</user_request>";
+        let expected_t3 = concat!(
+            "<t3_code_instructions>Rules</t3_code_instructions>\n",
+            "<user_request>\nmodel: claude-sonnet-4.6\nFix bug\n</user_request>",
+        );
+        assert_eq!(apply_cursor_model_directive("hanyi/cursor-cloud", "claude-sonnet-4.6", t3_body), expected_t3);
+
+        let t3_handoff = concat!(
+            "<t3_code_instructions>Rules</t3_code_instructions>\n",
+            "<user_request>\nContext handoff\nUser message:\nFix bug\n</user_request>",
+        );
+        let expected_handoff = concat!(
+            "<t3_code_instructions>Rules</t3_code_instructions>\n",
+            "<user_request>\nContext handoff\nUser message:\nmodel: claude-sonnet-4.6\nFix bug\n</user_request>",
+        );
+        assert_eq!(
+            apply_cursor_model_directive("hanyi/cursor-cloud", "claude-sonnet-4.6", t3_handoff),
+            expected_handoff
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_cursor_model_secondary_menu_loads_cache_switches_and_injects_only_for_cursor_cloud() {
+        let cache_path = std::env::temp_dir().join(format!("rn-acp-cursor-live-{}.json", Ulid::generate()));
+        std::fs::write(
+            &cache_path,
+            r#"{
+                "version": 1,
+                "models": [
+                    { "id": "auto", "name": "Auto" },
+                    { "id": "claude-sonnet-4.6", "name": "Claude Sonnet 4.6" },
+                    { "id": "gpt-5.4", "name": "GPT-5.4" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let dir = Directory {
+            config_warning: None,
+            team: Some("hanyi的网络".into()),
+            person: "hanyi".into(),
+            machine: "whq".into(),
+            machines: vec![],
+            sessions: vec![
+                sample_session("hanyi/cursor-cloud", "whq", "cli", "idle", Tier::Turn, None),
+                sample_session("hanyi/chatgpt-2", "whq", "chatgpt", "idle", Tier::Turn, None),
+            ],
+        };
+        let fake = FakeBackend::new(true, dir);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_rd, server_wr) = tokio::io::split(server_io);
+        let (client_rd, mut client_wr) = tokio::io::split(client_io);
+
+        let cfg = AcpConfig {
+            default_target: AUTO_TARGET.into(),
+            wait_secs: 5,
+            inbox_chunk_secs: 1,
+            wakeup_cmd: None,
+            wakeup_targets: Vec::new(),
+            wakeup_cooldown_secs: DEFAULT_WAKEUP_COOLDOWN_SECS,
+            wakeup_timeout_secs: WAKEUP_TIMEOUT_SECS,
+            cursor_models_cache: Some(cache_path.clone()),
+        };
+        let server_task = tokio::spawn(serve(server_rd, server_wr, Backend::Fake(fake.clone()), cfg));
+        let mut lines = BufReader::new(client_rd).lines();
+
+        send_rpc(
+            &mut client_wr,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "/work" } }),
+        )
+        .await;
+        let created = read_rpc_line(&mut lines).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+        let cfg_opts = created["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(cfg_opts.len(), 2);
+        assert_eq!(cfg_opts[0]["id"], "model");
+        assert_eq!(cfg_opts[1]["id"], "cursor_model");
+        assert_eq!(cfg_opts[1]["type"], "select");
+        assert_eq!(cfg_opts[1]["currentValue"], "auto");
+        let cursor_opts = cfg_opts[1]["options"].as_array().unwrap();
+        assert_eq!(cursor_opts[0]["value"], "auto");
+        assert_eq!(cursor_opts[1]["value"], "claude-sonnet-4.6");
+        assert_eq!(cursor_opts[2]["value"], "gpt-5.4");
+
+        // Switch cursor_model secondary option.
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "cursor_model", "value": "claude-sonnet-4.6" },
+            }),
+        )
+        .await;
+        let updated = read_rpc_line(&mut lines).await;
+        assert_eq!(updated["result"]["configOptions"][1]["currentValue"], "claude-sonnet-4.6");
+
+        // Select cursor-cloud target.
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "model", "value": "hanyi/cursor-cloud" },
+            }),
+        )
+        .await;
+        let target_updated = read_rpc_line(&mut lines).await;
+        assert_eq!(target_updated["result"]["configOptions"][0]["currentValue"], "hanyi/cursor-cloud");
+        assert_eq!(target_updated["result"]["configOptions"][1]["currentValue"], "claude-sonnet-4.6");
+
+        // Prompt 1 -> cursor-cloud without manual model directive -> injects `model: claude-sonnet-4.6\n`.
+        fake.push_reply(Message {
+            id: "01JREPLYCUR000000000000001".into(),
+            from: "hanyi/cursor-cloud".into(),
+            from_agent: Some("cli".into()),
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "Done with sonnet".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Run check" }] },
+            }),
+        )
+        .await;
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg.get("id") == Some(&json!(4)) {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+        }
+
+        // Prompt 2 -> cursor-cloud WITH manual `model:` -> does not double-inject.
+        fake.push_reply(Message {
+            id: "01JREPLYCUR000000000000002".into(),
+            from: "hanyi/cursor-cloud".into(),
+            from_agent: Some("cli".into()),
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "Done with gpt".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "model: gpt-5.4\nRun check" }] },
+            }),
+        )
+        .await;
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg.get("id") == Some(&json!(5)) {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+        }
+
+        // Switch to non-cursor-cloud target -> must NOT inject `model:`.
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "model", "value": "hanyi/chatgpt-2" },
+            }),
+        )
+        .await;
+        let _ = read_rpc_line(&mut lines).await;
+
+        fake.push_reply(Message {
+            id: "01JREPLYCUR000000000000003".into(),
+            from: "hanyi/chatgpt-2".into(),
+            from_agent: Some("chatgpt".into()),
+            from_repo: None,
+            to: "hanyi/t3-test".into(),
+            via: None,
+            reply_to: Some("01JTESTMSG0000000000000001".into()),
+            body: "Done from chatgpt".into(),
+            wake: true,
+            notify: false,
+            sent_at: 0,
+            approval: None,
+            files: vec![],
+        })
+        .await;
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Hello chatgpt" }] },
+            }),
+        )
+        .await;
+        loop {
+            let msg = read_rpc_line(&mut lines).await;
+            if msg.get("id") == Some(&json!(7)) {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+        }
+
+        {
+            let sent = fake.sent.lock().await;
+            assert_eq!(sent.len(), 3);
+            match &sent[0] {
+                Request::Send { to, body, .. } => {
+                    assert_eq!(to, "hanyi/cursor-cloud");
+                    assert_eq!(body, "model: claude-sonnet-4.6\nRun check");
+                }
+                other => panic!("expected Send request, got {other:?}"),
+            }
+            match &sent[1] {
+                Request::Send { to, body, .. } => {
+                    assert_eq!(to, "hanyi/cursor-cloud");
+                    assert_eq!(body, "model: gpt-5.4\nRun check");
+                }
+                other => panic!("expected Send request, got {other:?}"),
+            }
+            match &sent[2] {
+                Request::Send { to, body, .. } => {
+                    assert_eq!(to, "hanyi/chatgpt-2");
+                    assert_eq!(body, "Hello chatgpt");
+                }
+                other => panic!("expected Send request, got {other:?}"),
+            }
+        }
+
+        client_wr.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&cache_path);
     }
 }
