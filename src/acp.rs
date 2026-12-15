@@ -1080,12 +1080,84 @@ struct TargetOption {
     description: String,
 }
 
+fn is_relayed_session(session: &SessionInfo) -> bool {
+    session.doing.as_deref().is_some_and(|doing| doing.to_ascii_lowercase().contains("through reason"))
+}
+
+fn session_person(session: &SessionInfo) -> &str {
+    if !session.person.is_empty() {
+        return session.person.as_str();
+    }
+    let without_machine = render::without_machine(&session.address);
+    without_machine.split_once('/').map_or("", |(person, _)| person)
+}
+
+fn session_short_name(session: &SessionInfo) -> &str {
+    let raw = if session.name.is_empty() { session.address.as_str() } else { session.name.as_str() };
+    let without_machine = render::without_machine(raw);
+    without_machine.rsplit('/').next().unwrap_or(without_machine)
+}
+
+fn strip_numeric_collision_suffix(name: &str) -> Option<&str> {
+    let (base, suffix) = name.rsplit_once('-')?;
+    if base.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(base)
+}
+
+fn matches_selected_target(session: &SessionInfo, selected: Option<&str>) -> bool {
+    let Some(cur) = selected else {
+        return false;
+    };
+    if cur == session.address {
+        return true;
+    }
+    cur.strip_prefix(session.address.as_str())
+        .and_then(|rest| rest.strip_prefix('@'))
+        .is_some_and(|machine| machine == session.machine)
+}
+
+fn dedupe_relayed_sessions<'a>(sessions: Vec<&'a SessionInfo>, selected: Option<&str>) -> Vec<&'a SessionInfo> {
+    let relayed_bases: HashSet<(String, String, String)> = sessions
+        .iter()
+        .filter(|s| is_relayed_session(s))
+        .map(|s| {
+            let person = session_person(s).to_ascii_lowercase();
+            let agent = s.agent.to_ascii_lowercase();
+            let name = session_short_name(s).to_ascii_lowercase();
+            (person, agent, name)
+        })
+        .collect();
+
+    sessions
+        .into_iter()
+        .filter(|s| {
+            if !is_relayed_session(s) || matches_selected_target(s, selected) {
+                return true;
+            }
+            let Some(base) = strip_numeric_collision_suffix(session_short_name(s)) else {
+                return true;
+            };
+            let person = session_person(s).to_ascii_lowercase();
+            let agent = s.agent.to_ascii_lowercase();
+            let base = base.to_ascii_lowercase();
+            !relayed_bases.contains(&(person, agent, base))
+        })
+        .collect()
+}
+
 fn rank_candidates(dir: &Directory, local_repo: Option<&str>) -> Vec<TargetOption> {
+    rank_candidates_for(dir, local_repo, None)
+}
+
+fn rank_candidates_for(dir: &Directory, local_repo: Option<&str>, selected: Option<&str>) -> Vec<TargetOption> {
     let live: Vec<&SessionInfo> = dir
         .sessions
         .iter()
         .filter(|s| !s.is_me && s.agent != "acp" && s.tier != Tier::None && s.status != "offline")
         .collect();
+    let live = dedupe_relayed_sessions(live, selected);
 
     let mut addr_counts: HashMap<&str, usize> = HashMap::new();
     for s in &live {
@@ -1443,7 +1515,8 @@ fn build_config_options(
     cursor_models_cache: &Path,
 ) -> Value {
     let mut options = Vec::new();
-    let candidates = dir.map(|d| rank_candidates(d, local_repo)).unwrap_or_default();
+    let selected = (current != AUTO_TARGET).then_some(current);
+    let candidates = dir.map(|d| rank_candidates_for(d, local_repo, selected)).unwrap_or_default();
 
     let has_current = current == AUTO_TARGET || candidates.iter().any(|c| c.value == current);
     if !has_current {
@@ -2074,6 +2147,67 @@ mod tests {
 
         let bob_linux = by_value("bob/codex@linux");
         assert_eq!(bob_linux["name"], "bob/codex@linux · codex");
+    }
+
+    fn sample_relayed_session(address: &str, machine: &str, agent: &str) -> SessionInfo {
+        let mut s = sample_session(address, machine, agent, "idle", Tier::Turn, None);
+        s.doing = Some(format!("personal agent ({agent}), through Reason"));
+        s
+    }
+
+    #[test]
+    fn dedupes_relayed_numeric_duplicates_only_when_primary_exists() {
+        let dir = Directory {
+            config_warning: None,
+            team: Some("hanyi的网络".into()),
+            person: "hanyi".into(),
+            machine: "whq".into(),
+            machines: vec![],
+            sessions: vec![
+                sample_relayed_session("hanyi/grokbot-xx", "whq", "cursor"),
+                sample_relayed_session("hanyi/grokbot-xx-2", "whq", "cursor"),
+                sample_relayed_session("hanyi/grokbot-wr-2", "whq", "cursor"),
+                sample_relayed_session("hanyi/grokbot-hy", "whq", "cursor"),
+                sample_session("hanyi/open-cursor", "whq", "cursor", "idle", Tier::Turn, None),
+                sample_session("hanyi/open-cursor-2", "whq", "cursor", "idle", Tier::Turn, None),
+            ],
+        };
+
+        let missing_cache = std::env::temp_dir().join(format!("rn-acp-dedupe-cache-{}.json", Ulid::generate()));
+        let config = build_config_options(Some(&dir), None, AUTO_TARGET, AUTO_TARGET, &missing_cache);
+        let options = config[0]["options"].as_array().unwrap();
+        let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+
+        assert!(values.contains(&"hanyi/grokbot-xx"), "primary relayed node must remain: {values:?}");
+        assert!(!values.contains(&"hanyi/grokbot-xx-2"), "duplicate relayed node must be hidden: {values:?}");
+        assert!(values.contains(&"hanyi/grokbot-wr-2"), "orphan -2 relayed node must remain: {values:?}");
+        assert!(values.contains(&"hanyi/grokbot-hy"), "other relayed node must remain: {values:?}");
+        assert!(values.contains(&"hanyi/open-cursor"), "local primary node must remain: {values:?}");
+        assert!(values.contains(&"hanyi/open-cursor-2"), "local -2 node must remain: {values:?}");
+
+        // Explicitly selected duplicate remains visible in config options to avoid UI mismatch.
+        let selected_cfg = build_config_options(Some(&dir), None, "hanyi/grokbot-xx-2", AUTO_TARGET, &missing_cache);
+        let selected_options = selected_cfg[0]["options"].as_array().unwrap();
+        let selected_values: Vec<&str> = selected_options.iter().filter_map(|o| o["value"].as_str()).collect();
+        assert!(selected_values.contains(&"hanyi/grokbot-xx-2"), "{selected_values:?}");
+        assert!(selected_values.contains(&"hanyi/grokbot-xx"), "{selected_values:?}");
+
+        // Different agent or different person does not hide a relayed `-<digits>` peer.
+        let cross_dir = Directory {
+            config_warning: None,
+            team: Some("hanyi的网络".into()),
+            person: "hanyi".into(),
+            machine: "whq".into(),
+            machines: vec![],
+            sessions: vec![
+                sample_relayed_session("alice/grokbot-xx", "whq", "cursor"),
+                sample_relayed_session("hanyi/grokbot-xx", "whq", "google"),
+                sample_relayed_session("hanyi/grokbot-xx-2", "whq", "cursor"),
+            ],
+        };
+        let cross_ranked = rank_candidates(&cross_dir, None);
+        let cross_ids: Vec<&str> = cross_ranked.iter().map(|o| o.value.as_str()).collect();
+        assert!(cross_ids.contains(&"hanyi/grokbot-xx-2"), "{cross_ids:?}");
     }
 
     #[test]
