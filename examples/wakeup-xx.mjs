@@ -15,9 +15,11 @@
  *   1. Webhook mode (when RN_WAKEUP_XX_WEBHOOK_URL is set via env or ~/.reason/acp/.env):
  *      POSTs minimal relay metadata JSON to the configured webhook via built-in `fetch`.
  *   2. Zero-config Reason Network CLI mode (default):
- *      Dynamically discovers an online `grokbot-xx*` node via `reason-network who --json`
- *      (falling back to `hanyi/grokbot-xx`) when `RN_WAKEUP_XX_TARGET` is unset or set to
- *      the default `hanyi/grokbot-xx`, then calls `reason-network send <target_xx> "<relay instruction>"`.
+ *      Dynamically discovers an online `grokbot-xx*` node via `reason-network who --json`,
+ *      preferring the primary suffix-less `grokbot-xx` node (regardless of `since`) before
+ *      falling back to `grokbot-xx-\d+` by descending `since` (or `hanyi/grokbot-xx`) when
+ *      `RN_WAKEUP_XX_TARGET` is unset or set to the default `hanyi/grokbot-xx`, then calls
+ *      `reason-network send <target_xx> "<relay instruction>"`.
  *
  * Loop protection:
  *   If `<to>` matches `^grokbot-xx(-\d+)?$` or resolves to `<target_xx>` itself
@@ -186,23 +188,26 @@ function selectBestGrokbotXx(whoData) {
 
     const address = sanitize(session.address || "");
     const rawName = address || sanitize(session.name || "");
-    if (!rawName || !GROKBOT_XX_RE.test(extractNodeName(rawName))) continue;
+    const nodeName = extractNodeName(rawName);
+    if (!rawName || !GROKBOT_XX_RE.test(nodeName)) continue;
 
     const resolvedAddress =
       address ||
       (session.person && session.name ? `${sanitize(session.person)}/${sanitize(session.name)}` : rawName);
     if (!resolvedAddress) continue;
 
+    const primaryRank = nodeName.toLowerCase() === "grokbot-xx" ? 1 : 0;
     const activeRank = status === "idle" || status === "live" ? 1 : 0;
     const localRank =
       localMachine && sanitize(session.machine || "").toLowerCase() === localMachine ? 1 : 0;
     const since = Number(session.since) || 0;
 
-    candidates.push({ address: resolvedAddress, activeRank, localRank, since });
+    candidates.push({ address: resolvedAddress, primaryRank, activeRank, localRank, since });
   }
 
   if (candidates.length === 0) return "";
   candidates.sort((a, b) => {
+    if (b.primaryRank !== a.primaryRank) return b.primaryRank - a.primaryRank;
     if (b.activeRank !== a.activeRank) return b.activeRank - a.activeRank;
     if (b.localRank !== a.localRank) return b.localRank - a.localRank;
     return b.since - a.since;
