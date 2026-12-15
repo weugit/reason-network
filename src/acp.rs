@@ -1472,6 +1472,19 @@ fn build_config_options(
         }));
     }
 
+    let model_option = json!({
+        "id": "model",
+        "name": "Target Agent",
+        "description": "Online Reason Network agent that receives prompts from this session",
+        "category": "model",
+        "type": "select",
+        "currentValue": current,
+        "options": options,
+    });
+    if !is_cursor_cloud_target(current) {
+        return json!([model_option]);
+    }
+
     let mut cursor_options: Vec<Value> = load_cursor_model_options(cursor_models_cache)
         .into_iter()
         .take(MAX_CURSOR_MODEL_OPTIONS)
@@ -1503,19 +1516,12 @@ fn build_config_options(
     }
 
     json!([
-        {
-            "id": "model",
-            "name": "Target Agent",
-            "description": "Online Reason Network agent that receives prompts from this session",
-            "category": "model",
-            "type": "select",
-            "currentValue": current,
-            "options": options,
-        },
+        model_option,
         {
             "id": CURSOR_MODEL_CONFIG_ID,
             "name": "Cursor Model",
             "description": "Cursor Cloud model used when routing prompts to a cursor-cloud session",
+            "category": "model_config",
             "type": "select",
             "currentValue": current_cursor_model,
             "options": cursor_options,
@@ -2749,6 +2755,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cursor_model_config_option_is_only_exposed_for_cursor_cloud_targets() {
+        let dir = Directory {
+            config_warning: None,
+            team: Some("hanyi的网络".into()),
+            person: "hanyi".into(),
+            machine: "whq".into(),
+            machines: vec![],
+            sessions: vec![
+                sample_session("hanyi/chief-of-staff", "whq", "claude-code", "idle", Tier::Push, None),
+                sample_session("hanyi/cursor-cloud", "whq", "cli", "idle", Tier::Turn, None),
+                sample_session("hanyi/gemini-1", "whq", "gemini", "idle", Tier::Turn, None),
+                sample_session("hanyi/ando-1", "whq", "ando", "idle", Tier::Turn, None),
+                sample_session("hanyi/grokbot-1", "whq", "grok", "idle", Tier::Turn, None),
+            ],
+        };
+        let missing_cache = std::env::temp_dir().join(format!("rn-acp-cursor-vis-{}.json", Ulid::generate()));
+
+        for target in [AUTO_TARGET, "hanyi/chief-of-staff", "hanyi/gemini-1", "hanyi/ando-1", "hanyi/grokbot-1"] {
+            let config = build_config_options(Some(&dir), None, target, AUTO_TARGET, &missing_cache);
+            let items = config.as_array().unwrap();
+            assert_eq!(items.len(), 1, "cursor_model must be hidden for target {target}");
+            assert_eq!(items[0]["id"], "model");
+            assert_eq!(items[0]["currentValue"], target);
+        }
+
+        for target in ["hanyi/cursor-cloud", "hanyi/cursor-cloud@whq"] {
+            let config = build_config_options(Some(&dir), None, target, "claude-sonnet-4.6", &missing_cache);
+            let items = config.as_array().unwrap();
+            assert_eq!(items.len(), 2, "cursor_model must be shown for target {target}");
+            assert_eq!(items[0]["id"], "model");
+            assert_eq!(items[0]["currentValue"], target);
+            assert_eq!(items[1]["id"], CURSOR_MODEL_CONFIG_ID);
+            assert_eq!(items[1]["category"], "model_config");
+            assert_eq!(items[1]["type"], "select");
+            assert_eq!(items[1]["currentValue"], "claude-sonnet-4.6");
+        }
+    }
+
     #[tokio::test]
     async fn acp_cursor_model_secondary_menu_loads_cache_switches_and_injects_only_for_cursor_cloud() {
         let cache_path = std::env::temp_dir().join(format!("rn-acp-cursor-live-{}.json", Ulid::generate()));
@@ -2772,6 +2817,7 @@ mod tests {
             machine: "whq".into(),
             machines: vec![],
             sessions: vec![
+                sample_session("hanyi/chief-of-staff", "whq", "claude-code", "idle", Tier::Push, None),
                 sample_session("hanyi/cursor-cloud", "whq", "cli", "idle", Tier::Turn, None),
                 sample_session("hanyi/chatgpt-2", "whq", "chatgpt", "idle", Tier::Turn, None),
             ],
@@ -2803,31 +2849,28 @@ mod tests {
         let created = read_rpc_line(&mut lines).await;
         let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
         let cfg_opts = created["result"]["configOptions"].as_array().unwrap();
-        assert_eq!(cfg_opts.len(), 2);
+        assert_eq!(cfg_opts.len(), 1);
         assert_eq!(cfg_opts[0]["id"], "model");
-        assert_eq!(cfg_opts[1]["id"], "cursor_model");
-        assert_eq!(cfg_opts[1]["type"], "select");
-        assert_eq!(cfg_opts[1]["currentValue"], "auto");
-        let cursor_opts = cfg_opts[1]["options"].as_array().unwrap();
-        assert_eq!(cursor_opts[0]["value"], "auto");
-        assert_eq!(cursor_opts[1]["value"], "claude-sonnet-4.6");
-        assert_eq!(cursor_opts[2]["value"], "gpt-5.4");
+        assert_eq!(cfg_opts[0]["currentValue"], "auto");
 
-        // Switch cursor_model secondary option.
+        // Switch to non-cursor-cloud target (`chief-of-staff`): `cursor_model` must stay hidden.
         send_rpc(
             &mut client_wr,
             json!({
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "session/set_config_option",
-                "params": { "sessionId": sid, "configId": "cursor_model", "value": "claude-sonnet-4.6" },
+                "params": { "sessionId": sid, "configId": "model", "value": "hanyi/chief-of-staff" },
             }),
         )
         .await;
-        let updated = read_rpc_line(&mut lines).await;
-        assert_eq!(updated["result"]["configOptions"][1]["currentValue"], "claude-sonnet-4.6");
+        let chief_updated = read_rpc_line(&mut lines).await;
+        let chief_opts = chief_updated["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(chief_opts.len(), 1);
+        assert_eq!(chief_opts[0]["id"], "model");
+        assert_eq!(chief_opts[0]["currentValue"], "hanyi/chief-of-staff");
 
-        // Select cursor-cloud target.
+        // Select cursor-cloud target: `cursor_model` appears with category `model_config` and cached options.
         send_rpc(
             &mut client_wr,
             json!({
@@ -2839,8 +2882,35 @@ mod tests {
         )
         .await;
         let target_updated = read_rpc_line(&mut lines).await;
-        assert_eq!(target_updated["result"]["configOptions"][0]["currentValue"], "hanyi/cursor-cloud");
-        assert_eq!(target_updated["result"]["configOptions"][1]["currentValue"], "claude-sonnet-4.6");
+        let target_opts = target_updated["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(target_opts.len(), 2);
+        assert_eq!(target_opts[0]["id"], "model");
+        assert_eq!(target_opts[0]["currentValue"], "hanyi/cursor-cloud");
+        assert_eq!(target_opts[1]["id"], "cursor_model");
+        assert_eq!(target_opts[1]["category"], "model_config");
+        assert_eq!(target_opts[1]["type"], "select");
+        assert_eq!(target_opts[1]["currentValue"], "auto");
+        let cursor_opts = target_opts[1]["options"].as_array().unwrap();
+        assert_eq!(cursor_opts[0]["value"], "auto");
+        assert_eq!(cursor_opts[1]["value"], "claude-sonnet-4.6");
+        assert_eq!(cursor_opts[2]["value"], "gpt-5.4");
+
+        // Switch cursor_model secondary option.
+        send_rpc(
+            &mut client_wr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "cursor_model", "value": "claude-sonnet-4.6" },
+            }),
+        )
+        .await;
+        let updated = read_rpc_line(&mut lines).await;
+        let updated_opts = updated["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(updated_opts.len(), 2);
+        assert_eq!(updated_opts[1]["category"], "model_config");
+        assert_eq!(updated_opts[1]["currentValue"], "claude-sonnet-4.6");
 
         // Prompt 1 -> cursor-cloud without manual model directive -> injects `model: claude-sonnet-4.6\n`.
         fake.push_reply(Message {
@@ -2863,7 +2933,7 @@ mod tests {
             &mut client_wr,
             json!({
                 "jsonrpc": "2.0",
-                "id": 4,
+                "id": 5,
                 "method": "session/prompt",
                 "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Run check" }] },
             }),
@@ -2871,7 +2941,7 @@ mod tests {
         .await;
         loop {
             let msg = read_rpc_line(&mut lines).await;
-            if msg.get("id") == Some(&json!(4)) {
+            if msg.get("id") == Some(&json!(5)) {
                 assert_eq!(msg["result"]["stopReason"], "end_turn");
                 break;
             }
@@ -2898,7 +2968,7 @@ mod tests {
             &mut client_wr,
             json!({
                 "jsonrpc": "2.0",
-                "id": 5,
+                "id": 6,
                 "method": "session/prompt",
                 "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "model: gpt-5.4\nRun check" }] },
             }),
@@ -2906,34 +2976,38 @@ mod tests {
         .await;
         loop {
             let msg = read_rpc_line(&mut lines).await;
-            if msg.get("id") == Some(&json!(5)) {
+            if msg.get("id") == Some(&json!(6)) {
                 assert_eq!(msg["result"]["stopReason"], "end_turn");
                 break;
             }
         }
 
-        // Switch to non-cursor-cloud target -> must NOT inject `model:`.
+        // Switch back to chief-of-staff -> `cursor_model` is hidden again and prompt must NOT inject `model:`.
         send_rpc(
             &mut client_wr,
             json!({
                 "jsonrpc": "2.0",
-                "id": 6,
+                "id": 7,
                 "method": "session/set_config_option",
-                "params": { "sessionId": sid, "configId": "model", "value": "hanyi/chatgpt-2" },
+                "params": { "sessionId": sid, "configId": "model", "value": "hanyi/chief-of-staff" },
             }),
         )
         .await;
-        let _ = read_rpc_line(&mut lines).await;
+        let back_to_chief = read_rpc_line(&mut lines).await;
+        let back_opts = back_to_chief["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(back_opts.len(), 1);
+        assert_eq!(back_opts[0]["id"], "model");
+        assert_eq!(back_opts[0]["currentValue"], "hanyi/chief-of-staff");
 
         fake.push_reply(Message {
             id: "01JREPLYCUR000000000000003".into(),
-            from: "hanyi/chatgpt-2".into(),
-            from_agent: Some("chatgpt".into()),
+            from: "hanyi/chief-of-staff".into(),
+            from_agent: Some("claude-code".into()),
             from_repo: None,
             to: "hanyi/t3-test".into(),
             via: None,
             reply_to: Some("01JTESTMSG0000000000000001".into()),
-            body: "Done from chatgpt".into(),
+            body: "Done from chief-of-staff".into(),
             wake: true,
             notify: false,
             sent_at: 0,
@@ -2945,15 +3019,15 @@ mod tests {
             &mut client_wr,
             json!({
                 "jsonrpc": "2.0",
-                "id": 7,
+                "id": 8,
                 "method": "session/prompt",
-                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Hello chatgpt" }] },
+                "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "Hello chief-of-staff" }] },
             }),
         )
         .await;
         loop {
             let msg = read_rpc_line(&mut lines).await;
-            if msg.get("id") == Some(&json!(7)) {
+            if msg.get("id") == Some(&json!(8)) {
                 assert_eq!(msg["result"]["stopReason"], "end_turn");
                 break;
             }
@@ -2978,8 +3052,8 @@ mod tests {
             }
             match &sent[2] {
                 Request::Send { to, body, .. } => {
-                    assert_eq!(to, "hanyi/chatgpt-2");
-                    assert_eq!(body, "Hello chatgpt");
+                    assert_eq!(to, "hanyi/chief-of-staff");
+                    assert_eq!(body, "Hello chief-of-staff");
                 }
                 other => panic!("expected Send request, got {other:?}"),
             }
