@@ -17,12 +17,17 @@
  *   3. On an incoming Reason Network message:
  *      - Unwraps T3 Code XML / 35KB handoff envelopes to extract the real user message and
  *        condense recent thread context.
- *      - Handles control commands (`/new`, `/archive`, `/status`, `/repo`, `/branch`, `/model`, `/help`)
+ *      - Handles control commands (`/new`, `/archive`, `/status`, `/repo`, `/branch`, `/models`, `/model`, `/help`)
  *        and inline directives (`repo:`, `branch:`, `model:`).
+ *      - Supports lazy on-demand key setup: starts online even before a key is configured, and on
+ *        the first real prompt or `/models` request opens the Cursor Cloud Agents dashboard + a
+ *        Windows native topmost masked input dialog that encrypts directly via Windows DPAPI
+ *        (`CurrentUser`) to `~/.config/cursor/api-key.dpapi` and seamlessly continues the request.
  *      - Launches a new Cursor Cloud Agent (`POST /v1/agents`) or continues the active peer agent
  *        (`POST /v1/agents/{id}/followup`), polls until completion (`GET /v1/agents/{id}`), fetches
- *        the assistant reply (`GET /v1/agents/{id}/conversation`), and sends it back with PR/branch
- *        links via `reason-network send <from> --from <name> --reply-to <id> -`.
+ *        the assistant reply (`GET /v1/agents/{id}/conversation`) and artifact links
+ *        (`GET /v1/agents/{id}/artifacts`), and sends it back with PR/branch/artifact links via
+ *        `reason-network send <from> --from <name> --reply-to <id> -`.
  *
  * CLI flags:
  *   --dry-run             Run offline self-tests (config, T3 envelope unwrap, directives, commands, repo parsing, DPAPI round-trip)
@@ -43,7 +48,8 @@
  *   CURSOR_CLOUD_POLL_INTERVAL_MS    Poll interval in ms (default: 8000)
  *   CURSOR_CLOUD_TIMEOUT_MS          Max wait per turn in ms (default: 1800000 = 30m)
  *   RN_CURSOR_NAME                   Reason Network session slug (default: cursor-cloud)
- *   RN_CURSOR_DOING                  Default `doing` status text (default: Cursor Cloud Agent · api.cursor.com)
+ *   RN_CURSOR_DOING                  Optional fixed `doing` status text override (default: dynamic based on key status)
+ *   RN_CURSOR_SETUP_TIMEOUT_MS       Timeout in ms for interactive first-use key dialog (default: 180000 = 3m)
  *   RN_CURSOR_NETWORK_BIN            Path to `reason-network` executable
  *   RN_CURSOR_LISTEN_WAIT_SECS       Seconds per `listen` call (default: 300)
  *   RN_CURSOR_UNWRAP_T3_ENVELOPE     Unwrap T3 Code XML/handoff envelopes (default: 1)
@@ -69,21 +75,25 @@ const DEFAULT_PID_FILE = path.join(ACP_DIR, "cursor-cloud-bridge.pid");
 const DEFAULT_STATE_FILE = path.join(ACP_DIR, "cursor-cloud-sessions.json");
 
 const DEFAULT_BASE_URL = "https://api.cursor.com";
+const CURSOR_DASHBOARD_URL = "https://cursor.com/dashboard?tab=cloud-agents";
 const DEFAULT_NODE_NAME = "cursor-cloud";
 const DEFAULT_DOING_TEXT = "Cursor Cloud Agent · api.cursor.com";
+const DEFAULT_DOING_TEXT_NO_KEY = "Cursor Cloud Agent · 首次使用配置 Key";
 const DEFAULT_REPO_RAW = "weugit/reason-network";
 const DEFAULT_BRANCH = "main";
 const DEFAULT_MODEL = "auto";
 const USER_AGENT = "cursor-cloud-bridge/0.1.0";
 
 const NODE_NAME = sanitizeNodeName(process.env.RN_CURSOR_NAME || DEFAULT_NODE_NAME);
-const DOING_TEXT = String(process.env.RN_CURSOR_DOING || DEFAULT_DOING_TEXT).trim() || DEFAULT_DOING_TEXT;
+const CUSTOM_DOING_OVERRIDE = String(process.env.RN_CURSOR_DOING || "").trim();
+const DOING_TEXT = CUSTOM_DOING_OVERRIDE || DEFAULT_DOING_TEXT;
 const BASE_URL = String(process.env.CURSOR_CLOUD_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, "");
 const AUTO_CREATE_PR = /^(1|true|yes)$/i.test(String(process.env.CURSOR_CLOUD_AUTO_PR || "false").trim());
 
 const LISTEN_WAIT_SECS = clampInt(process.env.RN_CURSOR_LISTEN_WAIT_SECS, 300, 15, 600);
 const POLL_INTERVAL_MS = clampInt(process.env.CURSOR_CLOUD_POLL_INTERVAL_MS, 8_000, 2_000, 60_000);
 const TURN_TIMEOUT_MS = clampInt(process.env.CURSOR_CLOUD_TIMEOUT_MS, 1_800_000, 15_000, 3_600_000);
+const KEY_SETUP_TIMEOUT_MS = clampInt(process.env.RN_CURSOR_SETUP_TIMEOUT_MS, 180_000, 15_000, 600_000);
 const HTTP_TIMEOUT_MS = 30_000;
 const SEND_TIMEOUT_MS = 30_000;
 const HOOK_TIMEOUT_MS = 10_000;
@@ -164,6 +174,19 @@ let shuttingDown = false;
 let pidLockOwned = false;
 let currentListenChild = null;
 let activeTurnAbort = null;
+let activeKeySetupPromise = null;
+
+function resolveIdleDoingText(hasKey, customOverride = CUSTOM_DOING_OVERRIDE) {
+  const override = String(customOverride || "").trim();
+  if (override) return override;
+  return hasKey ? DEFAULT_DOING_TEXT : DEFAULT_DOING_TEXT_NO_KEY;
+}
+
+async function getCurrentIdleDoingText(loadKeyFn = loadCursorApiKey) {
+  if (CUSTOM_DOING_OVERRIDE) return CUSTOM_DOING_OVERRIDE;
+  const keyInfo = await loadKeyFn();
+  return resolveIdleDoingText(Boolean(keyInfo && keyInfo.apiKey));
+}
 
 function clampInt(raw, fallback, min, max) {
   const n = Number.parseInt(String(raw ?? ""), 10);
@@ -587,6 +610,300 @@ async function loadCursorApiKey(options = {}) {
   return { apiKey: "", source: "missing", error: lastError };
 }
 
+function psSingleQuote(value) {
+  return `'${String(value ?? "").replace(/'/g, "''")}'`;
+}
+
+function buildInteractiveKeySetupPsScript({
+  targetPath = DEFAULT_DPAPI_KEY_FILE,
+  dashboardUrl = CURSOR_DASHBOARD_URL,
+  entropy = DPAPI_ENTROPY,
+  timeoutMs = KEY_SETUP_TIMEOUT_MS,
+} = {}) {
+  const safeTimeoutMs = clampInt(timeoutMs, KEY_SETUP_TIMEOUT_MS, 5_000, 600_000);
+  const timeoutSecs = Math.max(1, Math.round(safeTimeoutMs / 1000));
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "Add-Type -AssemblyName System.Security",
+    "[System.Windows.Forms.Application]::EnableVisualStyles()",
+    `$targetPath = ${psSingleQuote(targetPath)}`,
+    `$dashboardUrl = ${psSingleQuote(dashboardUrl)}`,
+    `$entropyText = ${psSingleQuote(entropy)}`,
+    `$timeoutMs = ${safeTimeoutMs}`,
+    "try { Start-Process $dashboardUrl | Out-Null } catch {}",
+    "$script:saved = $false",
+    "$script:timedOut = $false",
+    "$form = New-Object System.Windows.Forms.Form",
+    "$form.Text = 'Cursor Cloud API Key 配置'",
+    "$form.Size = New-Object System.Drawing.Size(540, 275)",
+    "$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen",
+    "$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog",
+    "$form.MaximizeBox = $false",
+    "$form.MinimizeBox = $false",
+    "$form.TopMost = $true",
+    "$form.ShowInTaskbar = $true",
+    "$form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)",
+    "$intro = New-Object System.Windows.Forms.Label",
+    "$intro.Location = New-Object System.Drawing.Point(20, 16)",
+    "$intro.Size = New-Object System.Drawing.Size(490, 48)",
+    "$intro.Text = '首次使用 Cursor Cloud，已为您在浏览器打开 Cursor 控制台。请在页面创建或复制 API Key 后粘贴到下方（通过 Windows DPAPI 加密保存，不落明文）：'",
+    "$form.Controls.Add($intro)",
+    "$link = New-Object System.Windows.Forms.LinkLabel",
+    "$link.Location = New-Object System.Drawing.Point(20, 66)",
+    "$link.Size = New-Object System.Drawing.Size(490, 22)",
+    "$link.Text = $dashboardUrl",
+    "$link.Add_LinkClicked({ try { Start-Process $dashboardUrl | Out-Null } catch {} })",
+    "$form.Controls.Add($link)",
+    "$promptLabel = New-Object System.Windows.Forms.Label",
+    "$promptLabel.Location = New-Object System.Drawing.Point(20, 96)",
+    "$promptLabel.Size = New-Object System.Drawing.Size(490, 20)",
+    "$promptLabel.Text = 'Cursor Cloud API Key（掩码输入）：'",
+    "$form.Controls.Add($promptLabel)",
+    "$textBox = New-Object System.Windows.Forms.TextBox",
+    "$textBox.Location = New-Object System.Drawing.Point(20, 120)",
+    "$textBox.Size = New-Object System.Drawing.Size(485, 26)",
+    "$textBox.UseSystemPasswordChar = $true",
+    "$form.Controls.Add($textBox)",
+    "$errLabel = New-Object System.Windows.Forms.Label",
+    "$errLabel.Location = New-Object System.Drawing.Point(20, 152)",
+    "$errLabel.Size = New-Object System.Drawing.Size(485, 28)",
+    "$errLabel.ForeColor = [System.Drawing.Color]::Firebrick",
+    `$errLabel.Text = '弹窗将在 ${timeoutSecs} 秒后自动超时关闭。'`,
+    "$form.Controls.Add($errLabel)",
+    "$okBtn = New-Object System.Windows.Forms.Button",
+    "$okBtn.Text = '确定'",
+    "$okBtn.Location = New-Object System.Drawing.Point(325, 190)",
+    "$okBtn.Size = New-Object System.Drawing.Size(85, 32)",
+    "$form.Controls.Add($okBtn)",
+    "$cancelBtn = New-Object System.Windows.Forms.Button",
+    "$cancelBtn.Text = '取消'",
+    "$cancelBtn.Location = New-Object System.Drawing.Point(420, 190)",
+    "$cancelBtn.Size = New-Object System.Drawing.Size(85, 32)",
+    "$cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel",
+    "$form.Controls.Add($cancelBtn)",
+    "$form.AcceptButton = $okBtn",
+    "$form.CancelButton = $cancelBtn",
+    "$timer = New-Object System.Windows.Forms.Timer",
+    "$timer.Interval = $timeoutMs",
+    "$timer.Add_Tick({",
+    "  $timer.Stop()",
+    "  $script:timedOut = $true",
+    "  $form.DialogResult = [System.Windows.Forms.DialogResult]::Abort",
+    "  $form.Close()",
+    "})",
+    "$okBtn.Add_Click({",
+    "  $raw = ($textBox.Text + '').Trim()",
+    "  $raw = $raw -replace '^(?:export\\s+)?CURSOR_API_KEY\\s*=\\s*', ''",
+    "  $raw = $raw.Trim().Trim([char]34, [char]39).Trim()",
+    "  if ([string]::IsNullOrWhiteSpace($raw)) {",
+    "    $errLabel.Text = '请输入有效的 Cursor Cloud API Key。'",
+    "    $textBox.Focus()",
+    "    return",
+    "  }",
+    "  $okBtn.Enabled = $false",
+    "  $cancelBtn.Enabled = $false",
+    "  $plainBytes = $null",
+    "  $tmpPath = $null",
+    "  try {",
+    "    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($raw)",
+    "    $entropyBytes = [System.Text.Encoding]::UTF8.GetBytes($entropyText)",
+    "    $protected = [System.Security.Cryptography.ProtectedData]::Protect($plainBytes, $entropyBytes, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)",
+    "    [Array]::Clear($plainBytes, 0, $plainBytes.Length)",
+    "    $b64 = [Convert]::ToBase64String($protected)",
+    "    if ([string]::IsNullOrWhiteSpace($b64) -or $b64.Contains($raw)) {",
+    "      throw 'DPAPI ciphertext verification failed.'",
+    "    }",
+    "    $parentDir = [System.IO.Path]::GetDirectoryName($targetPath)",
+    "    if (-not [string]::IsNullOrWhiteSpace($parentDir)) {",
+    "      [void][System.IO.Directory]::CreateDirectory($parentDir)",
+    "    }",
+    "    $tmpPath = '{0}.{1}.{2}.tmp' -f $targetPath, $PID, ([DateTime]::UtcNow.Ticks)",
+    "    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+    "    [System.IO.File]::WriteAllText($tmpPath, ($b64 + \"`n\"), $utf8NoBom)",
+    "    if (Test-Path -LiteralPath $targetPath) {",
+    "      [System.IO.File]::Replace($tmpPath, $targetPath, $null)",
+    "    } else {",
+    "      [System.IO.File]::Move($tmpPath, $targetPath)",
+    "    }",
+    "    $tmpPath = $null",
+    "    $textBox.Text = ''",
+    "    $raw = $null",
+    "    $script:saved = $true",
+    "    $form.DialogResult = [System.Windows.Forms.DialogResult]::OK",
+    "    $form.Close()",
+    "  } catch {",
+    "    if ($null -ne $plainBytes) { [Array]::Clear($plainBytes, 0, $plainBytes.Length) }",
+    "    if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }",
+    "    $okBtn.Enabled = $true",
+    "    $cancelBtn.Enabled = $true",
+    "    $errLabel.Text = '加密保存失败，请重试。'",
+    "    $textBox.Focus()",
+    "  }",
+    "})",
+    "$form.Add_Shown({",
+    "  $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal",
+    "  $form.Activate()",
+    "  $form.BringToFront()",
+    "  $textBox.Focus()",
+    "  $timer.Start()",
+    "})",
+    "[void]$form.ShowDialog()",
+    "$timer.Stop()",
+    "$timer.Dispose()",
+    "$form.Dispose()",
+    "if ($script:saved) {",
+    "  [Console]::Out.WriteLine('SAVED')",
+    "  exit 0",
+    "} elseif ($script:timedOut) {",
+    "  [Console]::Out.WriteLine('TIMEOUT')",
+    "  exit 3",
+    "} else {",
+    "  [Console]::Out.WriteLine('CANCELLED')",
+    "  exit 2",
+    "}",
+  ].join("\n");
+}
+
+async function promptInteractiveKeySetup({
+  targetPath = DEFAULT_DPAPI_KEY_FILE,
+  dashboardUrl = CURSOR_DASHBOARD_URL,
+  timeoutMs = KEY_SETUP_TIMEOUT_MS,
+} = {}) {
+  if (process.platform !== "win32") {
+    return {
+      status: "error",
+      error: "Interactive Windows DPAPI setup dialog is only supported on Windows (win32).",
+    };
+  }
+  const psScript = buildInteractiveKeySetupPsScript({
+    targetPath,
+    dashboardUrl,
+    entropy: DPAPI_ENTROPY,
+    timeoutMs,
+  });
+  const encodedCommand = Buffer.from(psScript, "utf16le").toString("base64");
+  const res = await runProcess(
+    resolvePowerShellBin(),
+    ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedCommand],
+    {
+      timeoutMs: timeoutMs + 10_000,
+    }
+  );
+  if (res.timedOut) {
+    return { status: "timeout", error: "" };
+  }
+  const marker = String(res.stdout || "").trim().toUpperCase();
+  if (res.code === 0 && marker.includes("SAVED")) {
+    return { status: "saved", error: "" };
+  }
+  if (res.code === 3 || marker.includes("TIMEOUT")) {
+    return { status: "timeout", error: "" };
+  }
+  if (res.code === 2 || marker.includes("CANCELLED")) {
+    return { status: "cancelled", error: "" };
+  }
+  return {
+    status: "error",
+    error: oneLine(res.stderr || res.stdout || `setup dialog exited with code ${res.code}`, 200),
+  };
+}
+
+async function ensureCursorApiKey({
+  onStatusUpdate = null,
+  setupPromptFn = null,
+  loadKeyFn = loadCursorApiKey,
+  setupTimeoutMs = KEY_SETUP_TIMEOUT_MS,
+} = {}) {
+  const existing = await loadKeyFn({ bypassCache: true });
+  if (existing && existing.apiKey) {
+    return {
+      ok: true,
+      keyInfo: existing,
+      status: "present",
+      freshlyConfigured: false,
+      message: "",
+    };
+  }
+
+  if (!activeKeySetupPromise) {
+    activeKeySetupPromise = (async () => {
+      try {
+        if (typeof onStatusUpdate === "function") {
+          await onStatusUpdate("Cursor Cloud · 等待首次配置 Key");
+        }
+        log("INFO", `[${NODE_NAME}] no Cursor API key configured; launching interactive Windows DPAPI setup dialog.`);
+        const runner = typeof setupPromptFn === "function" ? setupPromptFn : promptInteractiveKeySetup;
+        const promptResult = await runner({
+          targetPath: DEFAULT_DPAPI_KEY_FILE,
+          dashboardUrl: CURSOR_DASHBOARD_URL,
+          timeoutMs: setupTimeoutMs,
+        });
+
+        if (promptResult && promptResult.status === "saved") {
+          dpapiKeyCache.delete(path.resolve(DEFAULT_DPAPI_KEY_FILE));
+          const reloaded = await loadKeyFn({ bypassCache: true });
+          if (reloaded && reloaded.apiKey) {
+            log("INFO", `[${NODE_NAME}] Cursor API key saved and hot-reloaded (${reloaded.source}); continuing request.`);
+            return {
+              ok: true,
+              keyInfo: reloaded,
+              status: "saved",
+              freshlyConfigured: true,
+              message: "",
+            };
+          }
+          return {
+            ok: false,
+            keyInfo: reloaded || existing,
+            status: "error",
+            freshlyConfigured: false,
+            message: `[Cursor Cloud Bridge] 已保存 DPAPI 密钥文件但热加载失败（${reloaded?.error || "key missing"}）。请重试或检查 \`${DEFAULT_DPAPI_KEY_FILE}\`。`,
+          };
+        }
+
+        if (promptResult && promptResult.status === "timeout") {
+          const secs = Math.max(1, Math.round(setupTimeoutMs / 1000));
+          log("INFO", `[${NODE_NAME}] interactive Cursor API key setup timed out after ${secs}s.`);
+          return {
+            ok: false,
+            keyInfo: existing,
+            status: "timeout",
+            freshlyConfigured: false,
+            message: `配置弹窗超时（${secs}s），已取消 Cursor API Key 配置，下次发消息会再次引导。`,
+          };
+        }
+
+        if (promptResult && promptResult.status === "cancelled") {
+          log("INFO", `[${NODE_NAME}] user cancelled interactive Cursor API key setup.`);
+          return {
+            ok: false,
+            keyInfo: existing,
+            status: "cancelled",
+            freshlyConfigured: false,
+            message: "已取消 Cursor API Key 配置，下次发消息会再次引导。",
+          };
+        }
+
+        return {
+          ok: false,
+          keyInfo: existing,
+          status: "error",
+          freshlyConfigured: false,
+          message: `[Cursor Cloud Bridge] Cursor API Key 弹窗配置失败：${oneLine(promptResult?.error || "unknown error", 200)}。可运行 \`start-cursor-cloud-bridge.ps1 -Setup\` 或 \`--set-key-stdin\` 手动配置。`,
+        };
+      } finally {
+        activeKeySetupPromise = null;
+      }
+    })();
+  } else {
+    log("INFO", `[${NODE_NAME}] interactive Cursor API key setup already in progress; waiting on single-flight lock.`);
+  }
+
+  return activeKeySetupPromise;
+}
+
 function cleanEnv() {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -713,7 +1030,6 @@ function sleep(ms, signal = null) {
       if (signal) signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    t.unref();
     const onAbort = () => {
       clearTimeout(t);
       resolve();
@@ -1301,11 +1617,86 @@ async function fetchAvailableModels(apiKey) {
   if (!res.ok) {
     throw new Error(`GET /v1/models failed (HTTP ${res.status}): ${oneLine(res.rawText, 200)}`);
   }
-  const list = Array.isArray(res.json?.models) ? res.json.models : [];
-  const models = list
-    .map((item) => (typeof item === "string" ? item : String(item?.id || item?.name || "").trim()))
-    .filter(Boolean);
-  return { status: res.status, models };
+  const list = Array.isArray(res.json?.models)
+    ? res.json.models
+    : Array.isArray(res.json?.data)
+      ? res.json.data
+      : Array.isArray(res.json)
+        ? res.json
+        : [];
+  const seen = new Set();
+  const modelEntries = [];
+  for (const item of list) {
+    const id = typeof item === "string" ? item.trim() : String(item?.id || item?.name || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof item === "object" && item && typeof item.name === "string" ? item.name.trim() : "";
+    const description =
+      typeof item === "object" && item && typeof item.description === "string" ? item.description.trim() : "";
+    modelEntries.push({
+      id,
+      name: name && name !== id ? name : "",
+      description,
+    });
+  }
+  const models = modelEntries.map((entry) => entry.id);
+  return { status: res.status, models, modelEntries };
+}
+
+function formatModelsReply({
+  models = [],
+  modelEntries = null,
+  sessionModel = DEFAULT_MODEL,
+  defaultModel = getDefaultConfig().model,
+  baseUrl = BASE_URL,
+}) {
+  const normalizedEntries = [];
+  const seen = new Set();
+  const pushEntry = (entry) => {
+    const id = typeof entry === "string" ? entry.trim() : String(entry?.id || "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    normalizedEntries.push({
+      id,
+      name: typeof entry === "object" && entry && typeof entry.name === "string" ? entry.name.trim() : "",
+      description:
+        typeof entry === "object" && entry && typeof entry.description === "string" ? entry.description.trim() : "",
+    });
+  };
+
+  pushEntry({ id: "auto", name: "Cursor Cloud Auto" });
+  if (Array.isArray(modelEntries) && modelEntries.length > 0) {
+    for (const entry of modelEntries) pushEntry(entry);
+  } else {
+    for (const id of models) pushEntry(id);
+  }
+
+  const lines = [
+    `**Cursor Cloud 可用模型** (\`${baseUrl}/v1/models\`)`,
+    `- **当前会话模型**: \`${sessionModel}\``,
+    `- **默认模型**: \`${defaultModel}\``,
+    "",
+  ];
+
+  if (normalizedEntries.length === 0) {
+    lines.push("- *(未返回可用模型)*");
+  } else {
+    for (const entry of normalizedEntries) {
+      const tags = [];
+      if (entry.id === sessionModel) tags.push("当前会话");
+      if (entry.id === defaultModel) tags.push("默认");
+      const namePart = entry.name && entry.name !== entry.id ? ` (${entry.name})` : "";
+      const tagPart = tags.length > 0 ? ` — **${tags.join(" · ")}**` : "";
+      lines.push(`- \`${entry.id}\`${namePart}${tagPart}`);
+    }
+  }
+
+  if (sessionModel && !seen.has(sessionModel)) {
+    lines.push(`- \`${sessionModel}\` — **当前会话** *(未出现在当前 API 列表中)*`);
+  }
+
+  lines.push("", "使用 `/model <name>` 切换当前会话模型，或在消息前加 `model: <name>`。");
+  return lines.join("\n");
 }
 
 async function archiveCloudAgent(apiKey, agentId) {
@@ -1385,7 +1776,235 @@ function buildBranchWebUrl(repoUrl, branchName) {
   return "";
 }
 
-function formatAgentFooter({ agentId, agentUrl, repo, repoUrl, branch, model, remoteBranch, prUrl, note }) {
+const MAX_ARTIFACT_LINKS = 20;
+
+function isHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!/^https?:\/\//i.test(s)) return false;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function classifyArtifactKind(url, label = "", rawType = "", defaultKind = "artifact") {
+  const hint = `${String(rawType || "")} ${String(defaultKind || "")}`.toLowerCase();
+  if (/(?:video|record|screencast|replay|mp4|webm|mov)/.test(hint)) return "recording";
+  if (/(?:image|screenshot|snapshot|screen|photo|png|jpg|jpeg|webp)/.test(hint)) return "screenshot";
+
+  let pathProbe = String(label || "").toLowerCase();
+  if (!pathProbe && url) {
+    try {
+      pathProbe = new URL(url).pathname.toLowerCase();
+    } catch {
+      pathProbe = String(url).toLowerCase();
+    }
+  }
+  if (/\.(?:mp4|webm|mov|mkv|avi|m4v|gif)(?:$|\?)/i.test(pathProbe)) return "recording";
+  if (/\.(?:png|jpe?g|webp|bmp|svg)(?:$|\?)/i.test(pathProbe)) return "screenshot";
+  if (defaultKind === "recording" || defaultKind === "screenshot") return defaultKind;
+  return "artifact";
+}
+
+function deriveArtifactLabel(url, explicitLabel = "") {
+  const clean = String(explicitLabel || "").trim();
+  if (clean) return oneLine(clean, 100);
+  try {
+    const parsed = new URL(url);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length > 0) {
+      return oneLine(decodeURIComponent(segments[segments.length - 1]), 100);
+    }
+  } catch {
+    // Ignore malformed URL path decoding.
+  }
+  return "";
+}
+
+function extractArtifactLinks(sourceObj, defaultKind = "artifact") {
+  const collected = [];
+  const byUrl = new Map();
+
+  const addArtifact = (rawUrl, explicitLabel = "", rawType = "", kindHint = defaultKind) => {
+    const url = String(rawUrl || "").trim();
+    if (!isHttpUrl(url)) return;
+    const label = deriveArtifactLabel(url, explicitLabel);
+    const kind = classifyArtifactKind(url, label, rawType, kindHint);
+    const existing = byUrl.get(url);
+    if (existing) {
+      if (!existing.label && label) existing.label = label;
+      if (existing.kind === "artifact" && kind !== "artifact") existing.kind = kind;
+      return;
+    }
+    if (collected.length >= MAX_ARTIFACT_LINKS) return;
+    const entry = { url, label, kind };
+    byUrl.set(url, entry);
+    collected.push(entry);
+  };
+
+  const visitItem = (item, kindHint) => {
+    if (!item) return;
+    if (typeof item === "string") {
+      addArtifact(item, "", "", kindHint);
+      return;
+    }
+    if (typeof item !== "object" || Array.isArray(item)) return;
+    const url =
+      item.url ||
+      item.downloadUrl ||
+      item.download_url ||
+      item.presignedUrl ||
+      item.presigned_url ||
+      item.signedUrl ||
+      item.signed_url ||
+      item.recordingUrl ||
+      item.recording_url ||
+      item.videoUrl ||
+      item.video_url ||
+      item.screenshotUrl ||
+      item.screenshot_url ||
+      item.imageUrl ||
+      item.image_url ||
+      item.href ||
+      item.src ||
+      "";
+    const label =
+      item.name ||
+      item.filename ||
+      item.fileName ||
+      item.title ||
+      item.label ||
+      item.path ||
+      item.id ||
+      "";
+    const rawType =
+      item.type ||
+      item.kind ||
+      item.category ||
+      item.mimeType ||
+      item.mime_type ||
+      item.contentType ||
+      item.content_type ||
+      "";
+    if (url) {
+      addArtifact(url, label, rawType, kindHint);
+    }
+  };
+
+  const visitContainer = (node, kindHint = defaultKind, depth = 0) => {
+    if (!node || depth > 3) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visitItem(item, kindHint);
+      return;
+    }
+    if (typeof node !== "object") return;
+
+    const listFields = [
+      ["artifacts", "artifact"],
+      ["recordings", "recording"],
+      ["videos", "recording"],
+      ["screenshots", "screenshot"],
+      ["images", "screenshot"],
+      ["media", "artifact"],
+      ["items", kindHint],
+      ["data", kindHint],
+    ];
+    for (const [field, fieldKind] of listFields) {
+      if (Array.isArray(node[field])) {
+        for (const item of node[field]) visitItem(item, fieldKind);
+      } else if (node[field] && typeof node[field] === "object") {
+        visitItem(node[field], fieldKind);
+      }
+    }
+
+    const singularFields = [
+      ["recordingUrl", "recording"],
+      ["recording_url", "recording"],
+      ["videoUrl", "recording"],
+      ["video_url", "recording"],
+      ["screenshotUrl", "screenshot"],
+      ["screenshot_url", "screenshot"],
+      ["artifactUrl", "artifact"],
+      ["artifact_url", "artifact"],
+    ];
+    for (const [field, fieldKind] of singularFields) {
+      if (typeof node[field] === "string") {
+        addArtifact(node[field], "", fieldKind, fieldKind);
+      }
+    }
+
+    if (node.recording && typeof node.recording === "object") {
+      visitItem(node.recording, "recording");
+    }
+    if (node.screenshot && typeof node.screenshot === "object") {
+      visitItem(node.screenshot, "screenshot");
+    }
+    if (node.target && typeof node.target === "object") {
+      visitContainer(node.target, kindHint, depth + 1);
+    }
+    if (node.result && typeof node.result === "object") {
+      visitContainer(node.result, kindHint, depth + 1);
+    }
+  };
+
+  visitContainer(sourceObj, defaultKind, 0);
+  return collected;
+}
+
+function mergeArtifactLinks(...lists) {
+  const merged = [];
+  const byUrl = new Map();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || !isHttpUrl(item.url)) continue;
+      const existing = byUrl.get(item.url);
+      if (existing) {
+        if (!existing.label && item.label) existing.label = item.label;
+        if (existing.kind === "artifact" && item.kind && item.kind !== "artifact") existing.kind = item.kind;
+        continue;
+      }
+      if (merged.length >= MAX_ARTIFACT_LINKS) break;
+      const copy = {
+        url: item.url,
+        label: String(item.label || "").trim(),
+        kind: item.kind || "artifact",
+      };
+      byUrl.set(copy.url, copy);
+      merged.push(copy);
+    }
+  }
+  return merged;
+}
+
+async function fetchAgentArtifactsBestEffort(apiKey, agentId, signal = null) {
+  try {
+    const res = await cursorApiFetch(apiKey, `/v1/agents/${encodeURIComponent(agentId)}/artifacts`, {
+      method: "GET",
+      timeoutMs: 10_000,
+      signal,
+    });
+    if (!res.ok || !res.json) return [];
+    return extractArtifactLinks(res.json, "artifact");
+  } catch {
+    return [];
+  }
+}
+
+function formatArtifactBullet(artifact) {
+  const kindTag =
+    artifact.kind === "recording"
+      ? "[Recording]"
+      : artifact.kind === "screenshot"
+        ? "[Screenshot]"
+        : "[Artifact]";
+  const labelPart = artifact.label ? ` \`${artifact.label}\`` : "";
+  return `  - ${kindTag}${labelPart} (${artifact.url})`;
+}
+
+function formatAgentFooter({ agentId, agentUrl, repo, repoUrl, branch, model, remoteBranch, prUrl, artifacts = [], note }) {
   const lines = ["", "---"];
   if (note) lines.push(`- **Note**: ${note}`);
   if (agentId) {
@@ -1398,6 +2017,13 @@ function formatAgentFooter({ agentId, agentUrl, repo, repoUrl, branch, model, re
   }
   if (prUrl) {
     lines.push(`- **Pull Request**: ${prUrl}`);
+  }
+  const cleanArtifacts = mergeArtifactLinks(artifacts);
+  if (cleanArtifacts.length > 0) {
+    lines.push(`- **Artifacts (${cleanArtifacts.length})**:`);
+    for (const art of cleanArtifacts) {
+      lines.push(formatArtifactBullet(art));
+    }
   }
   return lines.join("\n");
 }
@@ -1539,7 +2165,11 @@ async function runCursorCloudTurn({ apiKey, session, promptText, onStatusUpdate,
     );
   }
 
-  const conversationText = await fetchConversationReply(apiKey, agentId, signal);
+  const [conversationText, apiArtifacts] = await Promise.all([
+    fetchConversationReply(apiKey, agentId, signal),
+    fetchAgentArtifactsBestEffort(apiKey, agentId, signal),
+  ]);
+  const artifacts = mergeArtifactLinks(extractArtifactLinks(finalState), apiArtifacts);
   const bodyText =
     conversationText ||
     String(finalState.summary || "").trim() ||
@@ -1554,6 +2184,7 @@ async function runCursorCloudTurn({ apiKey, session, promptText, onStatusUpdate,
     model: session.model,
     remoteBranch: session.remoteBranch,
     prUrl: session.prUrl,
+    artifacts,
     note,
   });
 
@@ -1570,21 +2201,36 @@ function formatHelpText() {
     "",
     "**Control commands:**",
     "- `/status` — Show active repo, branch, model, agent ID, and API key status",
+    "- `/models` — List available models from `GET /v1/models` and highlight current/default model",
+    "- `/model <name>` — Set model for this session (`auto`, `grok-4.7`, `claude-sonnet-4.6`, etc.); omit argument to list models",
     "- `/new [prompt]` — Detach active agent and start a fresh Cloud Agent (optionally running `prompt` right away)",
     "- `/archive` — Archive the current Cloud Agent on Cursor Cloud to stop idle credit usage",
     "- `/repo <owner/repo | GitHub URL> [branch]` — Set default repository (and optional base branch) for this conversation",
     "- `/branch <ref>` — Set base branch/ref for new Cloud Agents",
-    "- `/model <name>` — Set model (`auto`, `grok-4.7`, `claude-sonnet-4.6`, etc.); omit argument to list models",
     "- `/help` — Show this help",
     "",
     "**Inline directives (prefix any message):**",
     "- `repo: owner/name` (or full GitHub URL)",
     "- `branch: main`",
     "- `model: auto`",
+    "",
+    "**First-use API Key setup:**",
+    "- If no API key is configured yet, sending your first task or `/models` automatically opens Cursor Dashboard and a Windows DPAPI masked input dialog, saves to `~/.config/cursor/api-key.dpapi`, and continues your message seamlessly.",
   ].join("\n");
 }
 
-async function handleControlCommand({ cmd, rest, session, keyInfo, dryRun = false }) {
+async function handleControlCommand({
+  cmd,
+  rest,
+  session,
+  keyInfo,
+  dryRun = false,
+  onStatusUpdate = null,
+  setupPromptFn = null,
+  loadKeyFn = loadCursorApiKey,
+  fetchModelsFn = fetchAvailableModels,
+  setupTimeoutMs = KEY_SETUP_TIMEOUT_MS,
+}) {
   if (cmd === "help") {
     return { ok: true, reply: formatHelpText(), handled: true, continuePrompt: "" };
   }
@@ -1624,7 +2270,11 @@ async function handleControlCommand({ cmd, rest, session, keyInfo, dryRun = fals
     }
     if (session.prUrl) lines.push(`- **Pull Request**: ${session.prUrl}`);
     lines.push(
-      `- **API Key**: ${keyInfo.apiKey ? `configured (${keyInfo.source})` : `MISSING (run start-cursor-cloud-bridge.ps1 -Setup or --set-key-file to save ${DEFAULT_DPAPI_KEY_FILE})`}`
+      `- **API Key**: ${
+        keyInfo.apiKey
+          ? `configured (${keyInfo.source})`
+          : `未配置（首次发送任务或 /models 将自动弹窗引导配置，保存至 ${DEFAULT_DPAPI_KEY_FILE}）`
+      }`
     );
     return { ok: true, reply: lines.join("\n"), handled: true, continuePrompt: "" };
   }
@@ -1664,16 +2314,26 @@ async function handleControlCommand({ cmd, rest, session, keyInfo, dryRun = fals
         continuePrompt: "",
       };
     }
-    if (!keyInfo.apiKey) {
-      return {
-        ok: false,
-        reply: `Cannot archive \`${targetId}\`: CURSOR_API_KEY is missing. Run \`start-cursor-cloud-bridge.ps1 -Setup\` or save an encrypted key to \`${DEFAULT_DPAPI_KEY_FILE}\`.`,
-        handled: true,
-        continuePrompt: "",
-      };
+    let activeKeyInfo = keyInfo;
+    if (!activeKeyInfo.apiKey) {
+      const ensured = await ensureCursorApiKey({
+        onStatusUpdate,
+        setupPromptFn,
+        loadKeyFn,
+        setupTimeoutMs,
+      });
+      if (!ensured.ok) {
+        return {
+          ok: false,
+          reply: ensured.message,
+          handled: true,
+          continuePrompt: "",
+        };
+      }
+      activeKeyInfo = ensured.keyInfo;
     }
     try {
-      await archiveCloudAgent(keyInfo.apiKey, targetId);
+      await archiveCloudAgent(activeKeyInfo.apiKey, targetId);
       clearSessionAgent(session);
       saveSessionsToDisk();
       log("INFO", `[${NODE_NAME}] archived Cursor Cloud agent id=${targetId}`);
@@ -1759,31 +2419,60 @@ async function handleControlCommand({ cmd, rest, session, keyInfo, dryRun = fals
 
   if (cmd === "model" || cmd === "models") {
     if (!rest || cmd === "models") {
-      if (!dryRun && keyInfo.apiKey) {
-        try {
-          const { models } = await fetchAvailableModels(keyInfo.apiKey);
-          const listText = models.length > 0 ? models.map((m) => `\`${m}\``).join(", ") : "(none returned)";
+      const defaults = getDefaultConfig();
+      if (dryRun && typeof setupPromptFn !== "function" && fetchModelsFn === fetchAvailableModels) {
+        return {
+          ok: true,
+          reply: formatModelsReply({
+            models: [],
+            sessionModel: session.model,
+            defaultModel: defaults.model,
+            baseUrl: BASE_URL,
+          }),
+          handled: true,
+          continuePrompt: "",
+        };
+      }
+      let activeKeyInfo = keyInfo;
+      if (!activeKeyInfo.apiKey) {
+        const ensured = await ensureCursorApiKey({
+          onStatusUpdate,
+          setupPromptFn,
+          loadKeyFn,
+          setupTimeoutMs,
+        });
+        if (!ensured.ok) {
           return {
-            ok: true,
-            reply: `Current model: \`${session.model}\`.\nAvailable models from \`${BASE_URL}/v1/models\`: \`auto\`, ${listText}`,
-            handled: true,
-            continuePrompt: "",
-          };
-        } catch (err) {
-          return {
-            ok: true,
-            reply: `Current model: \`${session.model}\` (could not fetch /v1/models: ${oneLine(err.message, 160)}). Usage: \`/model <name>\``,
+            ok: false,
+            reply: ensured.message,
             handled: true,
             continuePrompt: "",
           };
         }
+        activeKeyInfo = ensured.keyInfo;
       }
-      return {
-        ok: true,
-        reply: `Current model: \`${session.model}\`. Usage: \`/model <name>\` (e.g. \`auto\`, \`grok-4.7\`, \`claude-sonnet-4.6\`)`,
-        handled: true,
-        continuePrompt: "",
-      };
+      try {
+        const fetched = await fetchModelsFn(activeKeyInfo.apiKey);
+        return {
+          ok: true,
+          reply: formatModelsReply({
+            models: fetched.models || [],
+            modelEntries: fetched.modelEntries || null,
+            sessionModel: session.model,
+            defaultModel: defaults.model,
+            baseUrl: BASE_URL,
+          }),
+          handled: true,
+          continuePrompt: "",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          reply: `当前会话模型: \`${session.model}\`（拉取 \`GET /v1/models\` 失败：${oneLine(err.message, 180)}）。可使用 \`/model <name>\` 手动指定模型。`,
+          handled: true,
+          continuePrompt: "",
+        };
+      }
     }
     const nextModel = rest.split(/\s+/)[0].trim();
     session.model = nextModel;
@@ -1854,12 +2543,23 @@ async function sendReasonReply(networkBin, { fromSlug, toAddr, replyToId, body }
   return res.stdout.trim();
 }
 
-async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusUpdate = null, sessionMap = peerSessions }) {
+async function processUserMessage({
+  fromAddr,
+  rawBody,
+  dryRun = false,
+  onStatusUpdate = null,
+  sessionMap = peerSessions,
+  loadKeyFn = loadCursorApiKey,
+  setupPromptFn = null,
+  fetchModelsFn = fetchAvailableModels,
+  runTurnFn = runCursorCloudTurn,
+  setupTimeoutMs = KEY_SETUP_TIMEOUT_MS,
+}) {
   const startedAt = Date.now();
   const normalized = normalizeIncomingPrompt(rawBody);
   const key = peerSessionKey(fromAddr);
   const session = getOrCreateSession(key, sessionMap);
-  const keyInfo = await loadCursorApiKey();
+  let keyInfo = await loadKeyFn();
 
   if (!normalized.userMessage) {
     return {
@@ -1880,6 +2580,11 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
       session,
       keyInfo,
       dryRun,
+      onStatusUpdate,
+      setupPromptFn,
+      loadKeyFn,
+      fetchModelsFn,
+      setupTimeoutMs,
     });
     if (cmdRes.handled) {
       return {
@@ -1930,7 +2635,7 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
     ? `${directives.promptText}\n\n---\n[Recent thread context]\n${normalized.handoffContext}`
     : directives.promptText;
 
-  if (dryRun) {
+  if (dryRun && typeof setupPromptFn !== "function" && runTurnFn === runCursorCloudTurn) {
     return {
       ok: true,
       elapsedMs: Date.now() - startedAt,
@@ -1943,14 +2648,34 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
   }
 
   if (!keyInfo.apiKey) {
+    const ensured = await ensureCursorApiKey({
+      onStatusUpdate,
+      setupPromptFn,
+      loadKeyFn,
+      setupTimeoutMs,
+    });
+    if (!ensured.ok) {
+      return {
+        ok: false,
+        elapsedMs: Date.now() - startedAt,
+        reply: ensured.message,
+        normalized,
+        directives,
+        finalPrompt,
+        session,
+      };
+    }
+    keyInfo = ensured.keyInfo;
+  }
+
+  if (dryRun && runTurnFn === runCursorCloudTurn) {
     return {
-      ok: false,
+      ok: true,
       elapsedMs: Date.now() - startedAt,
-      reply: [
-        `[Cursor Cloud Bridge] Missing \`CURSOR_API_KEY\`.`,
-        `Please run \`start-cursor-cloud-bridge.ps1 -Setup\` or save an encrypted key to \`${DEFAULT_DPAPI_KEY_FILE}\` via \`--set-key-file\` / \`--set-key-stdin\`, then retry.`,
-      ].join("\n"),
+      reply: `[dry-run] Would ${session.agentId ? `follow-up agent \`${session.agentId}\`` : "launch new Cursor Cloud agent"} on \`${session.repo}@${session.branch}\` (model: \`${session.model}\`), promptChars=${finalPrompt.length}`,
       normalized,
+      directives,
+      finalPrompt,
       session,
     };
   }
@@ -1958,7 +2683,7 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
   const abortController = new AbortController();
   activeTurnAbort = abortController;
   try {
-    const turnResult = await runCursorCloudTurn({
+    const turnResult = await runTurnFn({
       apiKey: keyInfo.apiKey,
       session,
       promptText: finalPrompt,
@@ -1968,6 +2693,8 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
     return {
       ...turnResult,
       normalized,
+      directives,
+      finalPrompt,
       session,
     };
   } catch (err) {
@@ -1976,6 +2703,8 @@ async function processUserMessage({ fromAddr, rawBody, dryRun = false, onStatusU
       elapsedMs: Date.now() - startedAt,
       reply: `[Cursor Cloud Bridge] ${oneLine(err.message, 400)}`,
       normalized,
+      directives,
+      finalPrompt,
       session,
     };
   } finally {
@@ -2037,7 +2766,8 @@ async function handleIncomingMessage(networkBin, msg) {
   } catch (err) {
     log("ERROR", `[${NODE_NAME}] failed to send reply to=${msg.from} reply_to=${msg.id || "none"}: ${oneLine(err.message)}`);
   } finally {
-    await setDoing(networkBin, NODE_NAME, DOING_TEXT);
+    const idleDoing = await getCurrentIdleDoingText();
+    await setDoing(networkBin, NODE_NAME, idleDoing);
   }
 }
 
@@ -2045,7 +2775,8 @@ async function runListenLoop(networkBin) {
   let backoffMs = 1_000;
   let doingApplied = false;
 
-  log("INFO", `[${NODE_NAME}] worker starting (doing="${DOING_TEXT}")`);
+  const initialDoing = await getCurrentIdleDoingText();
+  log("INFO", `[${NODE_NAME}] worker starting (doing="${initialDoing}")`);
 
   while (!shuttingDown) {
     let doingTimer = null;
@@ -2061,9 +2792,10 @@ async function runListenLoop(networkBin) {
                 if (shuttingDown || child.exitCode !== null) return;
                 const online = await isSessionOnline(networkBin, NODE_NAME);
                 if (online && !shuttingDown) {
-                  await setDoing(networkBin, NODE_NAME, DOING_TEXT);
+                  const idleDoing = await getCurrentIdleDoingText();
+                  await setDoing(networkBin, NODE_NAME, idleDoing);
                   doingApplied = true;
-                  log("INFO", `[${NODE_NAME}] online and listening (doing="${DOING_TEXT}")`);
+                  log("INFO", `[${NODE_NAME}] online and listening (doing="${idleDoing}")`);
                 }
               }, 600);
               doingTimer.unref();
@@ -2089,7 +2821,8 @@ async function runListenLoop(networkBin) {
       const messages = parseListenMessages(res.stdout);
       if (messages.length === 0) {
         if (!doingApplied) {
-          await setDoing(networkBin, NODE_NAME, DOING_TEXT);
+          const idleDoing = await getCurrentIdleDoingText();
+          await setDoing(networkBin, NODE_NAME, idleDoing);
           doingApplied = true;
         }
         continue;
@@ -2124,10 +2857,11 @@ async function runDryRunSelfTest() {
   const defaults = getDefaultConfig();
   const keyInfo = await loadCursorApiKey();
   const networkBin = resolveNetworkBin();
+  const currentDoing = resolveIdleDoingText(Boolean(keyInfo.apiKey));
 
   process.stdout.write("=== cursor-cloud-bridge --dry-run ===\n");
   process.stdout.write(
-    `Config: node=${NODE_NAME}, doing="${DOING_TEXT}", baseUrl=${BASE_URL}, defaultRepo=${defaults.repo}, defaultBranch=${defaults.branch}, defaultModel=${defaults.model}, networkBin=${networkBin}, apiKey=${keyInfo.apiKey ? `present (${keyInfo.source})` : `missing (expected env CURSOR_API_KEY or ${DEFAULT_DPAPI_KEY_FILE})`}\n`
+    `Config: node=${NODE_NAME}, doing="${currentDoing}", baseUrl=${BASE_URL}, defaultRepo=${defaults.repo}, defaultBranch=${defaults.branch}, defaultModel=${defaults.model}, networkBin=${networkBin}, apiKey=${keyInfo.apiKey ? `present (${keyInfo.source})` : `missing (expected env CURSOR_API_KEY or ${DEFAULT_DPAPI_KEY_FILE})`}\n`
   );
 
   // 1. Repo normalization checks
@@ -2356,6 +3090,241 @@ async function runDryRunSelfTest() {
     assert("DPAPI temp file cleaned up", !fs.existsSync(tmpDpapiFile));
   }
 
+  // 7. /models formatting & /help update checks
+  const helpOut = formatHelpText();
+  assert("command /help documents /models and lazy setup", helpOut.includes("/models") && helpOut.includes("api-key.dpapi"));
+
+  const modelsFormatted = formatModelsReply({
+    modelEntries: [
+      { id: "grok-4.7", name: "Grok 4.7" },
+      { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+    ],
+    sessionModel: "claude-sonnet-4.6",
+    defaultModel: "auto",
+    baseUrl: BASE_URL,
+  });
+  assert(
+    "formatModelsReply highlights current session model and default model",
+    modelsFormatted.includes("`auto` (Cursor Cloud Auto) — **默认**") &&
+      modelsFormatted.includes("`claude-sonnet-4.6` (Claude Sonnet 4.6) — **当前会话**") &&
+      modelsFormatted.includes("`grok-4.7` (Grok 4.7)")
+  );
+
+  // 8. Artifact link extraction & footer formatting (recordings, screenshots, generic artifacts)
+  const inlineStateArtifacts = extractArtifactLinks({
+    id: "bc_art_1",
+    target: {
+      url: "https://cursor.com/agents?selectedBcId=bc_art_1",
+      recordings: [{ name: "walkthrough.mp4", url: "https://cdn.cursor.com/a/walkthrough.mp4" }],
+      screenshotUrl: "https://cdn.cursor.com/a/final-ui.png",
+    },
+  });
+  const apiArtifactsPayload = extractArtifactLinks({
+    artifacts: [
+      { id: "art1", name: "walkthrough.mp4", downloadUrl: "https://cdn.cursor.com/a/walkthrough.mp4", mimeType: "video/mp4" },
+      { id: "art2", name: "report.html", url: "https://cdn.cursor.com/a/report.html" },
+      { id: "bad", name: "ignored.txt", url: "file:///C:/secret.txt" },
+    ],
+  });
+  const mergedArtifacts = mergeArtifactLinks(inlineStateArtifacts, apiArtifactsPayload);
+  assert(
+    "artifact extraction dedupes URLs, rejects non-HTTP URLs, and classifies kinds",
+    mergedArtifacts.length === 3 &&
+      mergedArtifacts.some((a) => a.kind === "recording" && a.url === "https://cdn.cursor.com/a/walkthrough.mp4") &&
+      mergedArtifacts.some((a) => a.kind === "screenshot" && a.url === "https://cdn.cursor.com/a/final-ui.png") &&
+      mergedArtifacts.some((a) => a.kind === "artifact" && a.url === "https://cdn.cursor.com/a/report.html"),
+    `count=${mergedArtifacts.length}`
+  );
+
+  const footerWithArtifacts = formatAgentFooter({
+    agentId: "bc_art_1",
+    agentUrl: "https://cursor.com/agents?selectedBcId=bc_art_1",
+    repo: "weugit/reason-network",
+    repoUrl: "https://github.com/weugit/reason-network",
+    branch: "main",
+    model: "auto",
+    remoteBranch: "cursor/add-artifacts",
+    prUrl: "https://github.com/weugit/reason-network/pull/99",
+    artifacts: mergedArtifacts,
+  });
+  assert(
+    "formatAgentFooter lists artifact links alongside Agent/Branch/PR URLs",
+    footerWithArtifacts.includes("**Artifacts (3)**") &&
+      footerWithArtifacts.includes("[Recording] `walkthrough.mp4` (https://cdn.cursor.com/a/walkthrough.mp4)") &&
+      footerWithArtifacts.includes("[Screenshot] `final-ui.png` (https://cdn.cursor.com/a/final-ui.png)") &&
+      footerWithArtifacts.includes("[Artifact] `report.html` (https://cdn.cursor.com/a/report.html)") &&
+      footerWithArtifacts.includes("**Pull Request**: https://github.com/weugit/reason-network/pull/99")
+  );
+
+  // 9. Lazy no-key startup branch, single-flight lock, seamless continuation, cancel & timeout
+  assert(
+    "idle doing text switches based on key availability",
+    resolveIdleDoingText(false, "") === DEFAULT_DOING_TEXT_NO_KEY &&
+      resolveIdleDoingText(true, "") === DEFAULT_DOING_TEXT &&
+      resolveIdleDoingText(false, "Custom Doing") === "Custom Doing"
+  );
+
+  const lazySessions = new Map();
+  let fakeStoredKey = "";
+  let setupInvokeCount = 0;
+  const fakeLoadKey = async () =>
+    fakeStoredKey
+      ? { apiKey: fakeStoredKey, source: `dpapi:${DEFAULT_DPAPI_KEY_FILE}`, error: "" }
+      : { apiKey: "", source: "missing", error: "" };
+
+  // Local read-only commands (/help, /status) MUST NOT trigger interactive setup when key is missing
+  const noKeyHelp = await processUserMessage({
+    fromAddr: "wz/lazy-peer@PC",
+    rawBody: "/help",
+    dryRun: true,
+    sessionMap: lazySessions,
+    loadKeyFn: fakeLoadKey,
+    setupPromptFn: async () => {
+      setupInvokeCount += 1;
+      return { status: "cancelled", error: "" };
+    },
+  });
+  const noKeyStatus = await processUserMessage({
+    fromAddr: "wz/lazy-peer@PC",
+    rawBody: "/status",
+    dryRun: true,
+    sessionMap: lazySessions,
+    loadKeyFn: fakeLoadKey,
+    setupPromptFn: async () => {
+      setupInvokeCount += 1;
+      return { status: "cancelled", error: "" };
+    },
+  });
+  assert(
+    "local commands (/help, /status) do not trigger key setup popup when key is missing",
+    noKeyHelp.ok && noKeyStatus.ok && setupInvokeCount === 0 && noKeyStatus.reply.includes("未配置")
+  );
+
+  // Cancel flow returns graceful Chinese notice
+  const cancelRes = await processUserMessage({
+    fromAddr: "wz/lazy-peer@PC",
+    rawBody: "Fix lint warning",
+    dryRun: true,
+    sessionMap: lazySessions,
+    loadKeyFn: fakeLoadKey,
+    setupPromptFn: async () => {
+      setupInvokeCount += 1;
+      return { status: "cancelled", error: "" };
+    },
+  });
+  assert(
+    "cancelled lazy key setup returns graceful reply",
+    !cancelRes.ok && setupInvokeCount === 1 && cancelRes.reply.includes("已取消 Cursor API Key 配置，下次发消息会再次引导")
+  );
+
+  // Timeout flow returns graceful Chinese notice
+  const timeoutRes = await processUserMessage({
+    fromAddr: "wz/lazy-peer@PC",
+    rawBody: "/models",
+    dryRun: true,
+    sessionMap: lazySessions,
+    loadKeyFn: fakeLoadKey,
+    setupTimeoutMs: 180_000,
+    setupPromptFn: async () => {
+      setupInvokeCount += 1;
+      return { status: "timeout", error: "" };
+    },
+  });
+  assert(
+    "timed-out lazy key setup on /models returns graceful reply",
+    !timeoutRes.ok && setupInvokeCount === 2 && timeoutRes.reply.includes("已取消 Cursor API Key 配置，下次发消息会再次引导")
+  );
+
+  // Concurrent requests share single-flight lock and seamlessly continue after simulated save
+  setupInvokeCount = 0;
+  let capturedPromptText = "";
+  const [concurrentPrompt, concurrentModels] = await Promise.all([
+    processUserMessage({
+      fromAddr: "wz/lazy-peer@PC",
+      rawBody: "Run unit tests and summarize failures",
+      dryRun: true,
+      sessionMap: lazySessions,
+      loadKeyFn: fakeLoadKey,
+      setupPromptFn: async () => {
+        setupInvokeCount += 1;
+        await sleep(30);
+        fakeStoredKey = "key_synthetic_lazy_saved_1234567890";
+        return { status: "saved", error: "" };
+      },
+      runTurnFn: async ({ apiKey, promptText }) => {
+        capturedPromptText = promptText;
+        return { ok: true, elapsedMs: 5, reply: `RAN:${Boolean(apiKey)}:${promptText}` };
+      },
+    }),
+    processUserMessage({
+      fromAddr: "wz/lazy-peer@PC",
+      rawBody: "/models",
+      dryRun: true,
+      sessionMap: lazySessions,
+      loadKeyFn: fakeLoadKey,
+      setupPromptFn: async () => {
+        setupInvokeCount += 1;
+        await sleep(30);
+        fakeStoredKey = "key_synthetic_lazy_saved_1234567890";
+        return { status: "saved", error: "" };
+      },
+      fetchModelsFn: async (apiKey) => ({
+        status: 200,
+        models: apiKey ? ["grok-4.7", "claude-sonnet-4.6"] : [],
+        modelEntries: apiKey
+          ? [
+              { id: "grok-4.7", name: "Grok 4.7" },
+              { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+            ]
+          : [],
+      }),
+    }),
+  ]);
+  assert(
+    "single-flight lock deduplicates concurrent setup popups and seamlessly executes both requests",
+    setupInvokeCount === 1 &&
+      concurrentPrompt.ok &&
+      capturedPromptText === "Run unit tests and summarize failures" &&
+      concurrentModels.ok &&
+      concurrentModels.reply.includes("`grok-4.7`") &&
+      concurrentModels.reply.includes("`auto` (Cursor Cloud Auto) — **当前会话 · 默认**"),
+    `setupInvokeCount=${setupInvokeCount}`
+  );
+
+  // 10. Validate generated WinForms PowerShell setup script via AST parser (parse-only, zero GUI)
+  if (process.platform === "win32") {
+    const generatedPs = buildInteractiveKeySetupPsScript({
+      targetPath: DEFAULT_DPAPI_KEY_FILE,
+      dashboardUrl: CURSOR_DASHBOARD_URL,
+      entropy: DPAPI_ENTROPY,
+      timeoutMs: 180_000,
+    });
+    const astCheckCmd = [
+      "$ErrorActionPreference = 'Stop'",
+      "$ms = New-Object System.IO.MemoryStream",
+      "[Console]::OpenStandardInput().CopyTo($ms)",
+      "$code = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())",
+      "$tokens = $null; $errors = $null",
+      "[void][System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errors)",
+      "if ($errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
+      "[Console]::Out.WriteLine('AST_OK')",
+    ].join("; ");
+    const astRes = await runProcess(
+      resolvePowerShellBin(),
+      ["-NoProfile", "-NonInteractive", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", astCheckCmd],
+      { timeoutMs: 15_000, stdinText: generatedPs }
+    );
+    assert(
+      "WinForms interactive DPAPI setup script passes PowerShell AST validation",
+      astRes.code === 0 &&
+        astRes.stdout.includes("AST_OK") &&
+        generatedPs.includes("UseSystemPasswordChar = $true") &&
+        generatedPs.includes("TopMost = $true") &&
+        generatedPs.includes(DPAPI_ENTROPY),
+      astRes.code === 0 ? "AST_OK" : oneLine(astRes.stderr || astRes.stdout, 180)
+    );
+  }
+
   const failed = checks.filter((c) => !c.ok);
   process.stdout.write(`\nSummary: ${checks.length - failed.length}/${checks.length} checks passed.\n`);
   process.exit(failed.length === 0 ? 0 : 1);
@@ -2515,16 +3484,17 @@ async function main() {
   const networkBin = resolveNetworkBin();
   const defaults = getDefaultConfig();
   const keyInfo = await loadCursorApiKey();
+  const initialDoing = resolveIdleDoingText(Boolean(keyInfo.apiKey));
 
   log(
     "INFO",
-    `Starting cursor-cloud-bridge (node="${NODE_NAME}", baseUrl="${BASE_URL}", defaultRepo="${defaults.repo}", defaultBranch="${defaults.branch}", defaultModel="${defaults.model}", networkBin="${networkBin}", keyStatus="${keyInfo.apiKey ? keyInfo.source : "missing"}", listenWait=${LISTEN_WAIT_SECS}s, pollMs=${POLL_INTERVAL_MS}ms, timeoutMs=${TURN_TIMEOUT_MS}ms)`
+    `Starting cursor-cloud-bridge (node="${NODE_NAME}", doing="${initialDoing}", baseUrl="${BASE_URL}", defaultRepo="${defaults.repo}", defaultBranch="${defaults.branch}", defaultModel="${defaults.model}", networkBin="${networkBin}", keyStatus="${keyInfo.apiKey ? keyInfo.source : "missing"}", listenWait=${LISTEN_WAIT_SECS}s, pollMs=${POLL_INTERVAL_MS}ms, timeoutMs=${TURN_TIMEOUT_MS}ms)`
   );
 
   if (!keyInfo.apiKey) {
     log(
-      "WARN",
-      `CURSOR_API_KEY is not configured yet (expected env CURSOR_API_KEY, CURSOR_API_KEY_FILE, or ${DEFAULT_DPAPI_KEY_FILE}). Bridge will stay online and check for the key dynamically on each request.`
+      "INFO",
+      `CURSOR_API_KEY is not configured yet (expected env CURSOR_API_KEY, CURSOR_API_KEY_FILE, or ${DEFAULT_DPAPI_KEY_FILE}). Bridge will stay online and trigger interactive DPAPI setup on the first real message or /models.`
     );
   }
 
