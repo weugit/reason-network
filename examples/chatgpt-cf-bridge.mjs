@@ -142,10 +142,10 @@ function cleanEnv() {
 }
 
 
-function runProcess(bin, args, input = null, timeout = 15000) {
+function runProcess(bin, args, input = null, timeout = 15000, signal) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
-      cwd: os.homedir(), env: cleanEnv(), windowsHide: true, shell: false,
+      cwd: os.homedir(), env: cleanEnv(), windowsHide: true, shell: false, signal,
       stdio: [input === null ? "ignore" : "pipe", "pipe", "ignore"],
     });
     children.add(child);
@@ -451,22 +451,27 @@ function unwrapT3Envelope(body) {
 }
 
 const validRoute = name => /^[a-z0-9_-]{1,32}$/.test(name) && redactSecrets(name) === name;
+const agentRoute = name => typeof name === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(name);
+// Reason CLI normalizes punctuation in --as before opening its inbox.
+const cliName = route => route.replace(/[-_]+/g, "-").replace(/-$/, "");
 const validId = id => typeof id === "string" && id !== "__proto__" && /^[\w][\w.:-]{0,99}$/.test(id);
 const validSender = from => typeof from === "string" && from.length <= 128 &&
   /^[\w.][\w.-]*(?:\/[\w.-]+)?(?:@[\w.-]+)?$/.test(from);
 const newThread = () => "thr_" + randomUUID();
 
-function parseTask(body, session, status) {
+function parseTask(body, session, status, bound) {
   let { prompt, context } = unwrapT3Envelope(body);
   const control = prompt.match(/^\/(status|route|help|new)(?:\s+([\s\S]*))?$/i);
   if (control) {
     const arg = (control[2] || "").trim();
     switch (control[1].toLowerCase()) {
       case "help":
+        if (bound) return { local: "/status 查看连接状态\n/new [正文] 开启新对话\n固定路由 " + bound };
         return { local: "/status 查看连接状态\n/route [名称] 查看或设置默认路由\nroute:deep 正文 仅本次使用 deep\n/new [正文] 开启新对话，保留默认路由\n/help 查看帮助" };
       case "status":
         return { local: `ChatGPT (CF MCP) · ${status}\n当前路由 ${session.route}` };
       case "route":
+        if (bound) return { local: "固定路由 " + bound };
         if (arg && !validRoute(arg)) return { local: "路由名限 1–32 个小写字母、数字、下划线或连字符。" };
         if (arg) session.route = arg;
         return { local: "当前路由 " + session.route };
@@ -480,15 +485,16 @@ function parseTask(body, session, status) {
   }
   const prefix = prompt.match(/^route\s*[:：=]\s*(\S+)(?:\s+|$)/i);
   const route = prefix ? prefix[1] : session.route;
+  if (bound && route !== bound) return { local: "固定路由 " + bound };
   if (prefix) prompt = prompt.slice(prefix[0].length).trim();
-  if (!validRoute(route) || !prompt) return { local: "请输入有效路由和任务正文，使用 /help 查看帮助。" };
+  if ((!bound && !validRoute(route)) || !prompt) return { local: "请输入有效路由和任务正文，使用 /help 查看帮助。" };
   const text = context && !session.fresh ? `${prompt}\n\n---\n[Recent thread context]\n${context}` : prompt;
   return { route, text: redactSecrets(text) };
 }
 
-async function sendReasonReply({ sender, origId }, body, run = runProcess) {
-  if (!validSender(sender) || !validId(origId)) throw new Error("Invalid local recipient");
-  await run(NETWORK_BIN, ["send", sender, "--from", NODE_NAME, "--reply-to", origId, "-"],
+async function sendReasonReply({ sender, origId, node = NODE_NAME }, body, run = runProcess) {
+  if (!validSender(sender) || !validId(origId) || (node !== NODE_NAME && !agentRoute(node))) throw new Error("Invalid local recipient");
+  await run(NETWORK_BIN, ["send", sender, "--from", node, "--reply-to", origId, "-"],
     truncateUtf8Bytes(redactSecrets(body), MAX_REPLY_BYTES), 30000);
 }
 
@@ -504,10 +510,11 @@ function auth(config) {
   return { Authorization: "Bearer " + config.deviceToken };
 }
 
-async function getWorker(config, endpoint) {
+async function getWorker(config, endpoint, payload) {
   const response = await fetch(config.workerUrl + endpoint, {
     redirect: "manual", signal: AbortSignal.timeout(15000),
     headers: endpoint === "/healthz" ? {} : auth(config),
+    ...(payload && { method: "POST", headers: { ...auth(config), "Content-Type": "application/json" }, body: JSON.stringify(payload) }),
   });
   if (!response.ok) {
     await response.body?.cancel();
@@ -572,17 +579,19 @@ class Bridge {
     this.running = this.supervise();
   }
 
-  async incoming({ id, from, body, replyTo }) {
-    if (!validId(id) || !validSender(from) || isSelfSender(from, NODE_NAME) ||
-        redactSecrets(id) !== id || redactSecrets(from) !== from) return;
+  async incoming({ id: origId, from, body, replyTo }, bound) {
+    const node = bound ? cliName(bound) : NODE_NAME;
+    if (!validId(origId) || !validSender(from) || isSelfSender(from, node) ||
+        redactSecrets(origId) !== origId || redactSecrets(from) !== from) return;
+    const id = bound ? "cf_" + createHash("sha256").update(bound + "\n" + origId).digest("hex") : origId;
     const state = this.state;
     if (Object.hasOwn(state.active, id) || Object.hasOwn(state.completed, id)) return;
-    const peer = from.toLowerCase();
+    const peer = (bound ? bound + ":" : "") + from.toLowerCase();
     if (peer === "__proto__") return;
-    const session = Object.hasOwn(state.sessions, peer) ? state.sessions[peer] : { thread: newThread(), route: "default" };
+    const session = Object.hasOwn(state.sessions, peer) ? state.sessions[peer] : { thread: newThread(), route: bound || "default" };
     const status = !this.config ? "未配置" : this.ready ? "已连接" : "正在连接";
-    const task = parseTask(body, session, status);
-    const target = { sender: from, origId: id };
+    const task = parseTask(body, session, status, bound);
+    const target = { sender: from, origId, node };
     if (task.local) {
       state.sessions[peer] = session;
       this.save();
@@ -593,7 +602,7 @@ class Bridge {
       const config = await this.setupPromise;
       if (!config) return this.deliver(target, "尚未完成配置。请在本机运行 start-chatgpt-cf-bridge.ps1 -Setup 后重试。");
       this.start(config);
-      if (state !== this.state) return this.incoming({ id, from, body, replyTo });
+      if (state !== this.state) return this.incoming({ id: origId, from, body, replyTo }, bound);
       // The first-use dialog may have registered the credential after parsing this prompt.
       task.text = redactSecrets(task.text);
     }
@@ -755,36 +764,107 @@ async function firstUse() {
   }
 }
 
-async function listen(bridge) {
+async function listen(bridge, agent, signal = bridge.controller.signal) {
+  const route = agent?.route;
+  const node = route ? cliName(route) : NODE_NAME;
   const updateDoing = () => runProcess(NETWORK_BIN, [
-    "hook", "cli", "doing", "--session", NODE_NAME, "--doing", doing(!!bridge.config),
+    "hook", "cli", "doing", "--session", node, "--doing",
+    agent ? agent.display_name + " · CF MCP" : doing(!!bridge.config),
   ], null, 10000).catch(() => log("WARN", "Could not update Reason session status"));
   let delay = 1000;
-  while (!bridge.controller.signal.aborted) {
+  while (!signal.aborted) {
     const timer = setTimeout(updateDoing, 600);
     try {
-      const output = await runProcess(NETWORK_BIN, ["listen", "--as", NODE_NAME, "--wait", "300"], null, 330000);
+      const output = await runProcess(NETWORK_BIN, ["listen", "--as", route || NODE_NAME, "--wait", "300"], null, 330000, signal);
       clearTimeout(timer);
       delay = 1000;
       for (const message of parseListenMessages(output)) {
-        if (bridge.controller.signal.aborted) break;
+        if (signal.aborted) break;
         const configured = !!bridge.config;
-        try { await bridge.incoming(message); }
+        try { await bridge.incoming(message, route); }
         catch { log("ERROR", "Local message handling failed"); }
         if (!configured && bridge.config) await updateDoing();
       }
     } catch {
       clearTimeout(timer);
-      if (bridge.controller.signal.aborted) break;
+      if (signal.aborted) break;
       log("WARN", `Reason listen failed, retrying in ${delay} ms`);
-      await sleep(delay, null, { signal: bridge.controller.signal }).catch(() => {});
+      await sleep(delay, null, { signal }).catch(() => {});
       delay = Math.min(30000, delay * 2);
     }
   }
 }
 
+async function syncAgents(bridge, running, start = listen, end = node =>
+  runProcess(NETWORK_BIN, ["hook", "cli", "session-end", "--session", node], null, 10000).catch(() => {})) {
+  const { agents } = await getWorker(bridge.config, "/bridge/agents");
+  if (!Array.isArray(agents) || bridge.controller.signal.aborted) return;
+  const wanted = new Map();
+  const names = new Set([NODE_NAME]);
+  for (const agent of agents) {
+    if (!agentRoute(agent.route) || agent.route === "default" || typeof agent.display_name !== "string") continue;
+    const name = cliName(agent.route);
+    if (names.has(name)) {
+      log("WARN", "Skipped conflicting Reason session for route " + agent.route);
+      continue;
+    }
+    names.add(name);
+    wanted.set(agent.route, agent);
+  }
+  for (const [route, current] of running) {
+    if (wanted.get(route)?.display_name === current.display_name) continue;
+    current.controller.abort();
+    await current.done;
+    await end(cliName(route));
+    running.delete(route);
+  }
+  for (const [route, agent] of wanted) {
+    if (running.has(route) || bridge.controller.signal.aborted) continue;
+    const controller = new AbortController();
+    const done = start(bridge, agent, controller.signal);
+    running.set(route, { display_name: agent.display_name, controller, done });
+  }
+}
+
+async function watchAgents(bridge) {
+  const running = new Map();
+  const { signal } = bridge.controller;
+  while (!signal.aborted) {
+    if (bridge.ready) {
+      try { await syncAgents(bridge, running); }
+      catch { log("WARN", "Agent refresh failed, retaining current listeners"); }
+    }
+    await sleep(bridge.ready ? 15000 : 1000, null, { signal }).catch(() => {});
+  }
+  for (const item of running.values()) item.controller.abort();
+}
+
+async function createInvite(config, [route, ...args]) {
+  if (!config || !agentRoute(route) || cliName(route) === NODE_NAME || args.length % 2) throw new Error("Invalid invite");
+  const payload = { route };
+  for (let i = 0; i < args.length; i += 2) {
+    const value = args[i + 1];
+    if (args[i] === "--name" && value.trim() && !/[\x00-\x1f\x7f]/.test(value)) payload.display_name = value;
+    else if (args[i] === "--kind" && ["grokbot", "gemini", "custom"].includes(value)) payload.kind = value;
+    else throw new Error("Invalid option");
+  }
+  const i = await getWorker(config, "/bridge/invites", payload);
+  const url = new URL(i.invite_url);
+  if (i.route !== route || url.origin !== config.workerUrl || !/^\/invite\/[\w-]{43}$/.test(url.pathname) ||
+      url.href !== config.workerUrl + url.pathname || i.redeem_url !== url.href + "/redeem") throw new Error("Invalid invitation");
+  return `请接入 Reason 节点 ${route}，在 ${new Date(i.expires_at).toISOString()} 前完成一次性兑换。
+接入说明 ${url.href}
+请在安全环境中 POST ${i.redeem_url}，无需主人口令。禁止打印响应或在聊天中回传任何凭据。
+将 api_key 直接存入密钥管理器，配置 ${config.workerUrl}/mcp 的 Authorization: Bearer <api_key>。
+有 HTTPS 接收端时用 wake_me 设置通知。调用 get_pending_messages 查收，用 reply_message 回复。`;
+}
+
 async function main() {
   const flag = process.argv[2];
+  if (flag === "--create-invite") {
+    console.log(await createInvite(await loadConfig(CONFIG_FILE, {}), process.argv.slice(3)));
+    return;
+  }
   if (process.argv.length > 3) throw new Error("Unexpected arguments");
   if (dryRun) return selfTest();
   if (flag === "--set-config-stdin") {
@@ -823,7 +903,7 @@ async function main() {
   try { bridge.start(await loadConfig()); }
   catch { log("WARN", "Cannot read config, use -Setup"); }
   log("INFO", doing(!!bridge.config));
-  await listen(bridge);
+  await Promise.all([listen(bridge), watchAgents(bridge)]);
 }
 
 // Minimal loopback-only RFC 6455 fixture for the native client. Decode masked
@@ -948,6 +1028,9 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
     sent.length = 0;
 
     const pulls = [], received = [], acks = [];
+    const agents = [{ route: "default" }, { route: "grokbot-hy", display_name: "汉译外联" },
+      { route: "gemini-xx", display_name: "开发" }];
+    let issued;
     let connections = 0, pings = 0, healthChecks = 0;
     const offline = { type: "reply", message_id: "m2", seq: 2, text: "补拉成功" };
     server = createServer((req, res) => {
@@ -957,6 +1040,17 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
         return res.end(JSON.stringify({ ok: true }));
       }
       if (req.headers.authorization !== "Bearer " + token) return res.writeHead(401).end();
+      if (req.url === "/bridge/agents") return res.end(JSON.stringify({ agents }));
+      if (req.url === "/bridge/invites" && req.method === "POST") {
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", chunk => { body += chunk; });
+        return req.on("end", () => {
+          issued = JSON.parse(body);
+          const invite_url = mock.workerUrl + "/invite/" + randomBytes(32).toString("base64url");
+          res.end(JSON.stringify({ ...issued, invite_url, redeem_url: invite_url + "/redeem", expires_at: Date.now() + 900000 }));
+        });
+      }
       const match = req.url.match(/^\/bridge\/messages\?since_seq=(\d+)$/);
       if (!match) return res.writeHead(404).end();
       const since = Number(match[1]);
@@ -984,6 +1078,8 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
           send({ ...response, type: "reply_message" });
         } else if (frame.message_id === "m3") {
           send({ type: "reply_message", message_id: "m3", seq: 3, text: "恢复成功" });
+        } else if (frame.message_id.startsWith("cf_")) {
+          send({ type: "reply", message_id: frame.message_id, seq: received.length, text: frame.route });
         } else {
           setTimeout(() => socket.destroy(), 60);
         }
@@ -1028,6 +1124,30 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
     check("restart uses persisted since_seq and original ID", pulls.at(-1) === 2 && received.length === 3 &&
       received.at(-1).text === "离线任务" && sent.at(-1).args[5] === "m3" && sent.at(-1).input === "恢复成功" &&
       readState(state).lastSeq === 3);
+    const prompt = await createInvite(mock, ["grokbot-hy", "--name", "汉译外联", "--kind", "grokbot"]);
+    check("Chinese invitation via device API without credential exposure", issued.display_name === "汉译外联" &&
+      issued.kind === "grokbot" && prompt.includes("/invite/") && prompt.includes("/redeem") && !prompt.includes(token));
+    const running = new Map(), started = [], ended = [];
+    const refresh = () => syncAgents(bridge, running, (_, agent, signal) => {
+      started.push(agent);
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    }, node => ended.push(node));
+    await refresh();
+    await refresh();
+    check("one listener per non-default agent", started.length === 2 && started[0].display_name === "汉译外联");
+    const before = connections;
+    for (const { route } of started) {
+      await bridge.incoming({ from: sender, id: "same", body: "你好" }, route);
+      await until("reply from " + route, () => acks.includes(received.at(-1).message_id) &&
+        sent.at(-1).args[3] === route && sent.at(-1).args[5] === "same" && sent.at(-1).input === route);
+    }
+    check("one socket, independent threads and IDs", connections === before && received.length === 5 &&
+      received[3].thread_id !== received[4].thread_id && received[3].message_id !== received[4].message_id);
+    await bridge.incoming({ from: sender, id: "switch", body: "route:default 拒绝跨节点" }, "grokbot-hy");
+    check("bound route cannot be overridden", sent.at(-1).input === "固定路由 grokbot-hy");
+    agents.splice(0);
+    await refresh();
+    check("revoked listeners stopped", !running.size && ended.length === 2);
   } finally {
     await bridge?.stop();
     for (const socket of sockets) socket.destroy();
@@ -1042,6 +1162,7 @@ main().catch(error => {
   const flag = process.argv[2];
   const status = /^HTTP [1-5]\d\d$/.test(error.message) ? " (" + error.message + ")" : "";
   if (dryRun) console.error("SELF-TEST FAILED", error.stack?.match(/chatgpt-cf-bridge\.mjs:\d+:\d+/)?.[0] || "");
+  else if (flag === "--create-invite") console.error("Invite failed" + status + ". Check DPAPI config and --create-invite <route> [--name <name>] [--kind grokbot|gemini|custom].");
   else if (flag === "--health") console.error("HEALTH FAIL" + status + ". Check config, /healthz and device authorization.");
   else if (flag === "--config-status") console.error("CONFIG INVALID (check DPAPI and environment overrides)");
   else if (flag === "--set-config-stdin") console.error("SAVE FAILED (expected piped JSON with HTTPS origin and device token)");
