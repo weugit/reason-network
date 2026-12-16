@@ -494,7 +494,8 @@ function parseTask(body, session, status, bound) {
 
 async function sendReasonReply({ sender, origId, node = NODE_NAME }, body, run = runProcess) {
   if (!validSender(sender) || !validId(origId) || (node !== NODE_NAME && !agentRoute(node))) throw new Error("Invalid local recipient");
-  await run(NETWORK_BIN, ["send", sender, "--from", node, "--reply-to", origId, "-"],
+  // Use listen --as's stable session key. Reason resolves its current (possibly suffixed) address.
+  await run(NETWORK_BIN, ["send", sender, "--from", "cli:" + node, "--reply-to", origId, "-"],
     truncateUtf8Bytes(redactSecrets(body), MAX_REPLY_BYTES), 30000);
 }
 
@@ -557,6 +558,7 @@ class Bridge {
     this.ready = false;
     this.queue = Promise.resolve();
     this.inFlight = new Map();
+    this.failedReplies = new Map();
   }
 
   save() {
@@ -644,7 +646,17 @@ class Bridge {
     const text = frame.reply_text ?? frame.text;
     if (typeof text !== "string" || !text.trim()) return;
     if (target) {
-      await this.deliver(target, text);
+      try {
+        await this.deliver(target, text);
+      } catch {
+        if (this.ws === ws) {
+          this.inFlight.delete(id);
+          this.failedReplies.set(id, frame);
+          log("WARN", `Reason reply failed for cli:${target.node || NODE_NAME} (message ${id}), retrying on heartbeat`);
+        }
+        return;
+      }
+      this.failedReplies.delete(id);
       delete active[id];
       this.inFlight.delete(id);
       completed[id] = Date.now();
@@ -653,7 +665,8 @@ class Bridge {
       }
     } else if (!Object.hasOwn(completed, id)) return;
     const seq = Number(frame.seq);
-    if (Number.isSafeInteger(seq) && seq > this.state.lastSeq) this.state.lastSeq = seq;
+    // Keep failed replies replayable across restarts even if later deliveries succeed.
+    if (!this.failedReplies.size && Number.isSafeInteger(seq) && seq > this.state.lastSeq) this.state.lastSeq = seq;
     this.save();
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reply_ack", message_id: id }));
   }
@@ -696,6 +709,7 @@ class Bridge {
         bridge.ready = false;
         bridge.ws = null;
         bridge.inFlight.clear();
+        bridge.failedReplies.clear();
         bridge.controller.signal.removeEventListener("abort", finish);
         try { ws.close(); } catch { /* Already closed. */ }
         resolve();
@@ -704,7 +718,7 @@ class Bridge {
         this.queue = this.queue.then(async () => {
           if (this.ws === ws) await work();
         }).catch(() => {
-          log("WARN", "Worker sync or local delivery failed, retrying from saved cursor");
+          log("WARN", "Worker sync failed, retrying from saved cursor");
           finish();
         });
       };
@@ -717,6 +731,9 @@ class Bridge {
           if (awaitingPong || [...this.inFlight.values()].some(t => Date.now() - t > 30000)) return finish();
           awaitingPong = true;
           ws.send("ping");
+          for (const [id, frame] of this.failedReplies) {
+            enqueue(() => this.failedReplies.has(id) && this.receive(frame, ws));
+          }
         }, this.heartbeat);
         enqueue(() => this.sync(ws));
       };
@@ -1101,12 +1118,12 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
     check("enqueue_message shape", received.length === 1 && received[0].type === "enqueue_message" &&
       received[0].route === "deep" && received[0].from === sender && received[0].text === "测试问题");
     check("precise sender, reply-to, UTF-8 stdin and timeout", sent.length === 1 && sent[0].bin === NETWORK_BIN &&
-      sent[0].args.join(" ") === `send ${sender} --from ${NODE_NAME} --reply-to m1 -` &&
+      sent[0].args.join(" ") === `send ${sender} --from cli:${NODE_NAME} --reply-to m1 -` &&
       sent[0].input === "第一条😀" && sent[0].timeout === 30000);
     await bridge.incoming(incoming);
     await bridge.incoming({ from: sender, id: "m2", body: "第二条", replyTo: "m1" });
     await until("disconnect, since_seq replay and retry after local failure", () => acks.includes("m2"));
-    check("no early cursor advance or duplicate delivery", connections === 3 && pulls.join(",") === "0,1,1" &&
+    check("local retry without reconnect or duplicate delivery", connections === 2 && pulls.join(",") === "0,1" &&
       sent.length === 2 && sent[1].input === "补拉成功" && sent[1].args[5] === "m2" && acks.filter(id => id === "m2").length === 1);
     check("thread continuity, inline route only once", received.length === 2 && received[1].thread_id === received[0].thread_id &&
       received[1].route === "fast" && received[1].reply_to === "m1");
@@ -1139,7 +1156,7 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
     for (const { route } of started) {
       await bridge.incoming({ from: sender, id: "same", body: "你好" }, route);
       await until("reply from " + route, () => acks.includes(received.at(-1).message_id) &&
-        sent.at(-1).args[3] === route && sent.at(-1).args[5] === "same" && sent.at(-1).input === route);
+        sent.at(-1).args[3] === "cli:" + route && sent.at(-1).args[5] === "same" && sent.at(-1).input === route);
     }
     check("one socket, independent threads and IDs", connections === before && received.length === 5 &&
       received[3].thread_id !== received[4].thread_id && received[3].message_id !== received[4].message_id);
