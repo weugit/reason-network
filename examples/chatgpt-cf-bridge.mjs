@@ -15,6 +15,8 @@ import { createServer } from "node:http";
 
 const ACP_DIR = path.join(os.homedir(), ".reason", "acp");
 const NETWORK_BIN = path.join(ACP_DIR, "reason-network.exe");
+const WAKEUP_XX_SCRIPT = path.join(ACP_DIR, "wakeup-xx.mjs");
+const WAKEUP_COOLDOWN_MS = 60_000;
 const CONFIG_FILE = path.join(os.homedir(), ".config", "chatgpt-cf", "config.dpapi");
 const DPAPI_ENTROPY = "reason-network-chatgpt-cf-v1";
 const STATE_FILE = path.join(ACP_DIR, "chatgpt-cf-state.json");
@@ -347,6 +349,33 @@ function extractSessionName(addr) {
   return slash >= 0 ? clean.slice(slash + 1) : clean;
 }
 
+function extractPerson(addr) {
+  const clean = stripMachine(addr);
+  const slash = clean.indexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : "";
+}
+
+function shouldTriggerGeminiDoorbell(bound, from) {
+  if (!bound || !/^gemini-/i.test(bound)) return false;
+  const senderSession = extractSessionName(from).toLowerCase();
+  if (!senderSession || senderSession.startsWith("t3-") || /^grokbot-xx(?:-\d+)?$/i.test(senderSession)) return false;
+  return true;
+}
+
+function triggerGeminiDoorbell({ bound, node, from, origId }, run = runProcess, scriptPath = WAKEUP_XX_SCRIPT) {
+  if (!fs.existsSync(scriptPath)) return Promise.resolve(false);
+  const person = extractPerson(from);
+  const to = person ? `${person}/${node}` : node;
+  const payload = JSON.stringify({ to, from, messageId: origId, delivery: "queued", sessionId: "" });
+  return run(process.execPath, [scriptPath], payload, 15000).then(
+    () => true,
+    () => {
+      log("WARN", `Gemini doorbell hook failed for ${bound}`);
+      return false;
+    }
+  );
+}
+
 function isSelfSender(fromAddr, slug) {
   return extractSessionName(fromAddr).toLowerCase() === String(slug || "").toLowerCase();
 }
@@ -553,6 +582,9 @@ class Bridge {
     this.heartbeat = settings.heartbeat ?? 30000;
     this.minimumDelay = settings.minimumDelay ?? 1000;
     this.setup = settings.setup ?? firstUse;
+    this.wakeup = settings.wakeup ?? (dryRun ? null : triggerGeminiDoorbell);
+    this.wakeupCooldownMs = settings.wakeupCooldownMs ?? WAKEUP_COOLDOWN_MS;
+    this.wakeupLastAt = new Map();
     this.controller = new AbortController();
     this.config = null;
     this.ready = false;
@@ -620,6 +652,14 @@ class Bridge {
     state.active[id] = { ...target, pending };
     this.save();
     this.flush(id, frame);
+    if (this.wakeup && shouldTriggerGeminiDoorbell(bound, from)) {
+      const now = Date.now();
+      const prev = this.wakeupLastAt.get(bound) || 0;
+      if (now - prev >= this.wakeupCooldownMs) {
+        this.wakeupLastAt.set(bound, now);
+        void Promise.resolve(this.wakeup({ bound, node, from, origId })).catch(() => {});
+      }
+    }
   }
 
   flush(id, frame) {
@@ -1162,6 +1202,18 @@ if ($errors.Count -eq 0) { [Console]::Write('OK') }`, SETUP_PS);
       received[3].thread_id !== received[4].thread_id && received[3].message_id !== received[4].message_id);
     await bridge.incoming({ from: sender, id: "switch", body: "route:default 拒绝跨节点" }, "grokbot-hy");
     check("bound route cannot be overridden", sent.at(-1).input === "固定路由 grokbot-hy");
+    const wakeCalls = [];
+    bridge.wakeup = info => { wakeCalls.push(info); };
+    bridge.wakeupCooldownMs = 60000;
+    await bridge.incoming({ from: "hanyi/t3-abc123@whq", id: "gem-acp", body: "from acp" }, "gemini-wesoft");
+    await bridge.incoming({ from: "hanyi/grokbot-xx@whq", id: "gem-xx", body: "from xx" }, "gemini-wesoft");
+    await bridge.incoming({ from: "hanyi/terminal@whq", id: "gem-cli-1", body: "from cli" }, "gemini-wesoft");
+    await bridge.incoming({ from: "hanyi/terminal@whq", id: "gem-cli-2", body: "from cli cooldown" }, "gemini-wesoft");
+    check("non-ACP Gemini doorbell triggers once with cooldown and skips t3-/grokbot-xx",
+      wakeCalls.length === 1 && wakeCalls[0].bound === "gemini-wesoft" && wakeCalls[0].origId === "gem-cli-1" &&
+      shouldTriggerGeminiDoorbell("gemini-hanyisoft", "hanyi/chief-of-staff@whq") &&
+      !shouldTriggerGeminiDoorbell("gemini-hanyisoft", "hanyi/t3-123@whq") &&
+      !shouldTriggerGeminiDoorbell("grokbot-hy", "hanyi/terminal@whq"));
     agents.splice(0);
     await refresh();
     check("revoked listeners stopped", !running.size && ended.length === 2);
